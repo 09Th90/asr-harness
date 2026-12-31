@@ -10,6 +10,7 @@ import { transcribeDashScopeAsr, defaultDashScopeEndpoint } from './dashscope.js
 import { transcribeMimoAsr, mimoEndpoint } from './mimo.js'
 import { applyReplacements, type AsrReplacementRule } from './replacements.js'
 import { encodeWavPcm16 } from './wav.js'
+import { isSenseVoiceRequiredLanguage, normalizeLanguageTag, type AsrLanguage } from './sentences.js'
 
 export interface LocalSessionCallbacks {
   onPartial?: (partial: { text: string; speaking: boolean; silenceMs: number }) => void
@@ -88,19 +89,23 @@ export class AsrManager {
   ): Promise<void> {
     if (this.preparePromise) return this.preparePromise
     const task = (async () => {
-      const language: 'zh' | 'en' = cfg.localLanguage === 'en' ? 'en' : 'zh'
+      const language = normalizeLanguageTag(cfg.localLanguage)
+      const streamingEnabled = !isSenseVoiceRequiredLanguage(language)
+      const useSenseVoice = cfg.useSenseVoice || !streamingEnabled
       const progress = onProgress ?? (() => undefined)
-      await ensureModel(language, {
-        cacheDir: this.cacheDir,
-        preferredHost: cfg.modelHost,
-        onProgress: p => progress({ key: p.key, file: p.file, percent: p.percent }),
-      })
+      if (streamingEnabled) {
+        await ensureModel(language === 'en' ? 'en' : 'zh', {
+          cacheDir: this.cacheDir,
+          preferredHost: cfg.modelHost,
+          onProgress: p => progress({ key: p.key, file: p.file, percent: p.percent }),
+        })
+      }
       await ensureModel('vad', {
         cacheDir: this.cacheDir,
         preferredHost: cfg.modelHost,
         onProgress: p => progress({ key: p.key, file: p.file, percent: p.percent }),
       })
-      if (cfg.useSenseVoice) {
+      if (useSenseVoice) {
         await ensureModel('sense', {
           cacheDir: this.cacheDir,
           preferredHost: cfg.modelHost,
@@ -119,20 +124,24 @@ export class AsrManager {
   }
 
   private buildInitConfig(cfg: AppConfig['asr']): LocalChildInitConfig {
-    const language: 'zh' | 'en' = cfg.localLanguage === 'en' ? 'en' : 'zh'
-    const streamPaths = modelPathsFor(language, this.cacheDir)
+    const language: AsrLanguage = normalizeLanguageTag(cfg.localLanguage)
+    const streamingEnabled = !isSenseVoiceRequiredLanguage(language)
+    const useSenseVoice = cfg.useSenseVoice || !streamingEnabled
+    const streamPaths = streamingEnabled ? modelPathsFor(language === 'en' ? 'en' : 'zh', this.cacheDir) : undefined
     const vadPaths = modelPathsFor('vad', this.cacheDir)
-    const sensePaths = cfg.useSenseVoice ? modelPathsFor('sense', this.cacheDir) : undefined
+    const sensePaths = useSenseVoice ? modelPathsFor('sense', this.cacheDir) : undefined
     return {
-      encoder: streamPaths.encoder!,
-      decoder: streamPaths.decoder!,
-      joiner: streamPaths.joiner!,
-      tokens: streamPaths.tokens!,
+      encoder: streamPaths?.encoder ?? '',
+      decoder: streamPaths?.decoder ?? '',
+      joiner: streamPaths?.joiner ?? '',
+      tokens: streamPaths?.tokens ?? '',
       vadModel: vadPaths.vadModel!,
       language,
-      finalizePadSec: streamPaths.finalizePadSec,
+      streamingEnabled,
+      senseLanguage: language,
+      finalizePadSec: streamPaths?.finalizePadSec ?? 0.5,
       silenceMs: cfg.silenceMs,
-      useSenseVoice: cfg.useSenseVoice,
+      useSenseVoice,
       senseITN: cfg.senseITN,
       senseModel: sensePaths?.model,
       senseTokens: sensePaths?.modelTokens,

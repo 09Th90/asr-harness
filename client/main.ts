@@ -183,6 +183,37 @@ function setSubtitle(text: string): void {
   qs('subtitleText').textContent = text
 }
 
+const MAX_SUBTITLE_LINES = 4
+
+/** Render live / final ASR captions as stacked sentence lines instead of one oversized single line. */
+function setSubtitleSegments(segments: unknown, fallbackText: unknown): void {
+  const el = qs('subtitleText')
+  const list = Array.isArray(segments)
+    ? segments.map(item => String(item ?? '').trim()).filter(Boolean)
+    : []
+  if (list.length === 0) {
+    const text = String(fallbackText ?? '').trim()
+    el.textContent = text
+    return
+  }
+  el.textContent = ''
+  const hiddenCount = Math.max(0, list.length - MAX_SUBTITLE_LINES)
+  const shown = hiddenCount > 0 ? list.slice(hiddenCount) : list
+  if (hiddenCount > 0) {
+    const head = document.createElement('span')
+    head.className = 'subtitle-line omitted'
+    head.textContent = `…前面还有 ${hiddenCount} 句`
+    el.appendChild(head)
+  }
+  shown.forEach((line, i) => {
+    const span = document.createElement('span')
+    span.className = 'subtitle-line' + (i === shown.length - 1 ? ' current' : ' prev')
+    span.textContent = line
+    span.title = line
+    el.appendChild(span)
+  })
+}
+
 function appendNotice(text: string): void {
   setSubtitle(text)
 }
@@ -285,10 +316,10 @@ function handleServerEvent(msg: JsonMap): void {
       if (msg.active) setSubtitle('LLM 口述整理中…')
       break
     case 'asr_partial':
-      if (msg.text) setSubtitle(String(msg.text))
+      if (msg.text) setSubtitleSegments(msg.segments, msg.text)
       break
     case 'asr_final':
-      setSubtitle(String(msg.text || ''))
+      setSubtitleSegments(msg.segments, msg.text || '')
       break
     case 'auto_submit_pending':
       setSubtitle(`即将发送：${String(msg.text || '')}（${Math.round(Number(msg.delayMs || 0))}ms 内继续开口可合并）`)
@@ -317,7 +348,10 @@ function handleServerEvent(msg: JsonMap): void {
       lastTurnId = String(msg.turnId || '')
       player.setActiveTurn(lastTurnId)
       currentTextBubble = null
-      appendBubble('user', String(msg.input || ''))
+      const userLines = Array.isArray(msg.inputSegments)
+        ? (msg.inputSegments as unknown[]).map(item => String(item ?? '').trim()).filter(Boolean)
+        : []
+      appendBubble('user', userLines.length > 0 ? userLines.join('\n') : String(msg.input || ''))
       refreshStatusUI()
       break
     }
@@ -516,6 +550,7 @@ function bindUiEvents(): void {
   qs('saveSettingsBtn').addEventListener('click', () => { void saveSettings() })
 
   qs('cfg-asrBackend').addEventListener('change', updateConditionalSettingsGroups)
+  qs('cfg-localLang').addEventListener('change', updateConditionalSettingsGroups)
   qs('cfg-ttsEngine').addEventListener('change', updateConditionalSettingsGroups)
   qs('cfg-ttsRate').addEventListener('input', (e) => {
     qs('ttsRateVal').textContent = Number((e.target as HTMLInputElement).value).toFixed(2)
@@ -576,6 +611,24 @@ function updateConditionalSettingsGroups(): void {
   qs('group-openai').classList.toggle('hidden', asr !== 'openai')
   qs('group-dashscope').classList.toggle('hidden', asr !== 'dashscope')
   qs('group-mimo').classList.toggle('hidden', asr !== 'mimo')
+  // ja / ko are recognised by SenseVoice only: force-enable and lock the checkbox, explain why.
+  const localLang = qs<HTMLSelectElement>('cfg-localLang')?.value || 'zh'
+  const senseOnly = localLang === 'ja' || localLang === 'ko'
+  const senseBox = qs<HTMLInputElement>('cfg-useSenseVoice')
+  if (senseBox) {
+    if (senseOnly) {
+      senseBox.checked = true
+      senseBox.disabled = true
+    } else {
+      senseBox.disabled = false
+    }
+  }
+  const hint = qs('cfg-senseHint')
+  if (hint) {
+    hint.textContent = senseOnly
+      ? '日语 / 韩语没有本地流式模型：由 SenseVoice 显式语言增量识别（实时预览 + 停顿分段定稿），已自动启用。'
+      : '中文 / 英文：流式 Zipformer 实时预览，句末由 SenseVoice 按所选语言定稿；长句按停顿分段解码并按上下文断句显示。'
+  }
   const tts = qs<HTMLSelectElement>('cfg-ttsEngine').value
   qs('group-edgeTts').classList.toggle('hidden', tts !== 'edge')
   qs('group-openaiTts').classList.toggle('hidden', tts !== 'openai')

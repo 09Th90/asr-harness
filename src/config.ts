@@ -18,7 +18,7 @@ const SettingsSchema = z.object({
   }).default({}),
   asr: z.object({
     backend: z.enum(['local', 'openai', 'dashscope', 'mimo']).default('local'),
-    localLanguage: z.enum(['zh', 'en']).default('zh'),
+    localLanguage: z.enum(['zh', 'en', 'ja', 'ko']).default('zh'),
     useSenseVoice: z.boolean().default(true),
     senseITN: z.boolean().default(true),
     silenceMs: z.number().int().min(500).max(5000).default(1500),

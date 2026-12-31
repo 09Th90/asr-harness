@@ -1,10 +1,16 @@
+import type { AsrLanguage } from './sentences.js'
+
 export interface LocalChildInitConfig {
   encoder: string
   decoder: string
   joiner: string
   tokens: string
   vadModel: string
-  language: 'zh' | 'en'
+  language: AsrLanguage
+  /** false for ja/ko: no local streaming zipformer exists, SenseVoice drives partials and finals. */
+  streamingEnabled: boolean
+  /** Explicit language passed to SenseVoice (zh/en/ja/ko) — far more accurate than 'auto' on short clips. */
+  senseLanguage: AsrLanguage
   finalizePadSec: number
   silenceMs: number
   useSenseVoice: boolean

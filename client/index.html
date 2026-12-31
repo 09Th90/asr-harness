@@ -102,13 +102,14 @@
 
         <div id="group-local">
           <div class="grid-2">
-            <label>流式模型语言
-              <select id="cfg-localLang"><option value="zh">中文（中英混说）</option><option value="en">英文 Kroko</option></select>
+            <label>识别语言
+              <select id="cfg-localLang"><option value="zh">中文（中英混说）</option><option value="en">English（Kroko 流式）</option><option value="ja">日本語（SenseVoice）</option><option value="ko">한국어（SenseVoice）</option></select>
             </label>
             <label>模型源
               <select id="cfg-modelHost"><option value="https://huggingface.co">huggingface.co</option><option value="https://hf-mirror.com">hf-mirror.com 镜像</option></select>
             </label>
           </div>
+          <div class="cfg-hint" id="cfg-senseHint"></div>
           <label class="check"><input id="cfg-useSenseVoice" type="checkbox" /> 使用 SenseVoice 离线定稿（带标点 / ITN）</label>
           <label class="check"><input id="cfg-senseITN" type="checkbox" /> SenseVoice 数字与标点逆文本规范化 (ITN)</label>
           <div class="row-actions">

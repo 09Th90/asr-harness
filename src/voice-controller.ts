@@ -3,6 +3,7 @@ import { parseReplacementText } from './config.js'
 import { AsrManager, type LocalStreamingSession } from './asr/router.js'
 import { applyReplacements } from './asr/replacements.js'
 import { concatFloat32 } from './asr/wav.js'
+import { joinVoiceText, normalizeLanguageTag, splitAsrSentences, type AsrLanguage } from './asr/sentences.js'
 import { modelPathsFor } from './asr/model-download.js'
 import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -168,7 +169,7 @@ export class VoiceController {
           this.hasSpeech = true
           this.lastSpeechAt = Date.now()
         }
-        this.hooks.broadcast({ type: 'asr_partial', text: p.text, speaking: p.speaking })
+        this.hooks.broadcast({ type: 'asr_partial', text: p.text, segments: p.text ? splitAsrSentences(p.text, this.currentAsrLanguage()) : [], speaking: p.speaking })
       },
       onCrash: (msg) => {
         if (myGen !== this.sessionGen) return
@@ -307,7 +308,7 @@ export class VoiceController {
     this.sessionGen += 1
     this.pendingChunks = []
     this.pendingSamples = 0
-    this.hooks.broadcast({ type: 'asr_partial', text: '' })
+    this.hooks.broadcast({ type: 'asr_partial', text: '', segments: [] })
     this.hooks.broadcast({ type: 'listening_changed', active: false })
     this.broadcastState()
   }
@@ -319,7 +320,7 @@ export class VoiceController {
     this.pendingSamples = 0
     if (this.localSession) await this.localSession.reset().catch(() => undefined)
     this.hooks.broadcast({ type: 'utterance_cancelled' })
-    this.hooks.broadcast({ type: 'asr_partial', text: '' })
+    this.hooks.broadcast({ type: 'asr_partial', text: '', segments: [] })
     if (this.micMode !== 'toggle' && this.listening) {
       this.listening = false
       this.ownerSymbol = null
@@ -340,7 +341,7 @@ export class VoiceController {
     this.utterancePcm = []
     this.utteranceSamples = 0
     this.resetUtteranceBuffers()
-    this.hooks.broadcast({ type: 'asr_partial', text: '' })
+    this.hooks.broadcast({ type: 'asr_partial', text: '', segments: [] })
 
     const oldSession = this.localSession
     const oldInit = this.sessionInitPromise
@@ -376,7 +377,7 @@ export class VoiceController {
           } else {
             rawText = await this.asr.transcribeCloud(cfg.asr, {
               pcm: pcmSnapshot,
-              language: cfg.asr.localLanguage === 'en' ? 'en' : 'zh',
+              language: normalizeLanguageTag(cfg.asr.localLanguage),
               signal: new AbortController().signal,
             })
           }
@@ -420,7 +421,9 @@ export class VoiceController {
         }
       }
 
-      this.hooks.broadcast({ type: 'asr_final', text: finalText, rawText, polished, reason })
+      const lang = normalizeLanguageTag(cfg.asr.localLanguage)
+      const segments = splitAsrSentences(finalText, lang)
+      this.hooks.broadcast({ type: 'asr_final', text: finalText, segments, rawText, polished, reason })
       if (cfg.voice.autoSubmit) {
         if (this.micMode === 'once' && this.listening) {
           this.listening = false
@@ -431,21 +434,21 @@ export class VoiceController {
           void this.runAgentTurn(finalText)
         } else if (this.micMode === 'toggle' && cfg.voice.autoSubmitDelayMs > 0) {
           this.pendingAutoSubmitText = this.pendingAutoSubmitText
-            ? `${this.pendingAutoSubmitText}，${finalText}`
+            ? joinVoiceText(this.pendingAutoSubmitText, finalText, lang)
             : finalText
           this.clearAutoSubmitTimer(false)
           const text = this.pendingAutoSubmitText
           const delayMs = cfg.voice.autoSubmitDelayMs
-          this.hooks.broadcast({ type: 'auto_submit_pending', text, delayMs })
+          this.hooks.broadcast({ type: 'auto_submit_pending', text, segments: splitAsrSentences(text, lang), delayMs })
           this.autoSubmitTimer = setTimeout(() => this.flushPendingAutoSubmit(), delayMs)
           this.autoSubmitTimer.unref?.()
         } else {
-          const merged = this.pendingAutoSubmitText ? `${this.pendingAutoSubmitText}，${finalText}` : finalText
+          const merged = this.pendingAutoSubmitText ? joinVoiceText(this.pendingAutoSubmitText, finalText, lang) : finalText
           this.clearAutoSubmitTimer(true)
           void this.runAgentTurn(merged)
         }
       } else {
-        this.hooks.broadcast({ type: 'draft_text', text: finalText })
+        this.hooks.broadcast({ type: 'draft_text', text: finalText, segments })
       }
     } finally {
       this.finalizing = false
@@ -508,9 +511,14 @@ export class VoiceController {
     this.hooks.broadcast({ type: 'chat_cleared' })
   }
 
+  private currentAsrLanguage(): AsrLanguage {
+    return normalizeLanguageTag(this.config.get().asr.localLanguage)
+  }
+
   runAgentTurn(text: string): Promise<void> {
     const cleanText = text.trim()
     if (!cleanText) return Promise.resolve()
+    const inputSegments = splitAsrSentences(cleanText, this.currentAsrLanguage())
 
     // Serialize turns through a chain so interrupted turn's cleanup completes before the next starts.
     const runNext = this.turnChain.then(async () => {
@@ -530,7 +538,7 @@ export class VoiceController {
         }
       }
 
-      this.hooks.broadcast({ type: 'turn_started', turnId, input: cleanText })
+      this.hooks.broadcast({ type: 'turn_started', turnId, input: cleanText, inputSegments })
       this.broadcastState()
 
       const cfg = this.config.get()

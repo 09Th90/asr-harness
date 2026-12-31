@@ -1,11 +1,18 @@
 /**
  * Isolated ASR child process entry (forked by LocalAsrClient).
  * Adapted architecture from dsh-voice-mode asr-child.ts / sense-worker.ts (MIT).
- * Runs local sherpa-onnx WASM zipformer2 streaming + Silero VAD + SenseVoice refinement.
+ *
+ * Modes:
+ *  - zh / en: sherpa-onnx WASM streaming zipformer2 (live partials) + Silero VAD + SenseVoice final.
+ *  - ja / ko: no local streaming model exists; SenseVoice worker produces incremental partials
+ *             (throttled re-decodes of the recent audio window) and the final transcript.
+ * Long utterances are decoded in pause-aligned chunks (<= 8s each) for better accuracy and punctuation.
  */
 import { Worker } from 'node:worker_threads'
 import sherpa_onnx from 'sherpa-onnx'
 import { concatFloat32 } from './wav.js'
+import { splitPcmAtPauses } from './chunks.js'
+import { normalizeAsrText, type AsrLanguage } from './sentences.js'
 import type { LocalChildInitConfig, LocalChildOutbound, LocalChildRequest } from './local-protocol.js'
 
 interface OnlineStream {
@@ -38,18 +45,27 @@ const sherpa = sherpa_onnx as unknown as {
 const SAMPLE_RATE = 16_000
 const VAD_WINDOW = 512
 const MAX_STREAM_SAMPLES = 60 * SAMPLE_RATE
+const SENSE_PARTIAL_WINDOW_SAMPLES = 14 * SAMPLE_RATE
+const SENSE_PARTIAL_FIRST_SAMPLES = Math.round(0.8 * SAMPLE_RATE)
+const SENSE_PARTIAL_STEP_SAMPLES = Math.round(1.0 * SAMPLE_RATE)
+const SENSE_FINAL_MAX_CHUNK_SEC = 8
+const SENSE_FINAL_MIN_CHUNK_SEC = 3
 
 interface SegmentSession {
-  stream: OnlineStream
+  /** Null in SenseVoice-only mode (ja / ko). */
+  stream: OnlineStream | null
   chunks: Float32Array[]
   samples: number
   vadRem: Float32Array
-  vadBufSamples: number
   lastText: string
+  lastSpeaking: boolean
+  lastSilenceMs: number
   lastVoiceSample: number
   lastPartialAt: number
   hadSpeech: boolean
   finalized: boolean
+  sensePartialBusy: boolean
+  sensePartialTriggeredSamples: number
 }
 
 let recognizer: OnlineRecognizer | null = null
@@ -66,12 +82,23 @@ function ensureSenseWorker(cfg: LocalChildInitConfig): Promise<void> {
   if (senseReadyPromise) return senseReadyPromise
   senseReadyPromise = new Promise<void>((resolve, reject) => {
     const w = new Worker(cfg.senseWorkerPath, {
-      workerData: { model: cfg.senseModel, tokens: cfg.senseTokens, itn: cfg.senseITN },
+      workerData: {
+        model: cfg.senseModel,
+        tokens: cfg.senseTokens,
+        itn: cfg.senseITN,
+        language: cfg.senseLanguage,
+      },
     })
     senseWorker = w
+    let initDone = false
     const pingId = ++senseSeq
-    const timer = setTimeout(() => reject(new Error('SenseVoice worker init timed out')), 45_000)
-    const onMessage = (msg: { id: number; ok: boolean; text?: string; error?: string }): void => {
+    const initTimer = setTimeout(() => {
+      if (initDone) return
+      initDone = true
+      senseReadyPromise = null
+      reject(new Error('SenseVoice worker init timed out'))
+    }, 45_000)
+    w.on('message', (msg: { id: number; ok: boolean; text?: string; error?: string }) => {
       const pending = sensePending.get(msg.id)
       if (pending) {
         sensePending.delete(msg.id)
@@ -79,25 +106,28 @@ function ensureSenseWorker(cfg: LocalChildInitConfig): Promise<void> {
         if (msg.ok) pending.resolve(msg.text ?? '')
         else pending.reject(new Error(msg.error || 'SenseVoice decode failed'))
       }
-      if (msg.id === pingId) {
-        clearTimeout(timer)
-        w.off('exit', onExit)
-        resolve()
+      if (msg.id === pingId && !initDone) {
+        initDone = true
+        clearTimeout(initTimer)
+        if (msg.ok) resolve()
+        else reject(new Error(msg.error || 'SenseVoice init failed'))
       }
-    }
-    const onExit = (): void => {
-      clearTimeout(timer)
-      senseWorker = null
-      senseReadyPromise = null
-      reject(new Error('SenseVoice worker exited during init'))
-    }
-    w.on('message', onMessage)
-    w.once('exit', onExit)
-    sensePending.set(pingId, {
-      resolve: () => undefined,
-      reject: () => undefined,
-      timer,
     })
+    w.on('exit', (code) => {
+      if (senseWorker === w) senseWorker = null
+      senseReadyPromise = null
+      for (const [, p] of sensePending) {
+        clearTimeout(p.timer)
+        p.reject(new Error(`SenseVoice worker exited (code=${code})`))
+      }
+      sensePending.clear()
+      if (!initDone) {
+        initDone = true
+        clearTimeout(initTimer)
+        reject(new Error(`SenseVoice worker exited during init (code=${code})`))
+      }
+    })
+    sensePending.set(pingId, { resolve: () => undefined, reject: () => undefined, timer: initTimer })
     w.postMessage({ id: pingId, op: 'ping' })
   })
   return senseReadyPromise
@@ -116,12 +146,33 @@ function runSenseDecode(samples: Float32Array): Promise<string> {
       reject: (err) => { clearTimeout(timer); reject(err) },
       timer,
     })
-    senseWorker!.postMessage({ id, samples: samples })
+    senseWorker!.postMessage({ id, samples })
   })
 }
 
+/** Decode a long utterance with SenseVoice in pause-aligned chunks; keeps punctuation per chunk. */
+async function decodeFinalWithSense(pcm: Float32Array, language: AsrLanguage): Promise<string> {
+  const chunks = splitPcmAtPauses(pcm, {
+    sampleRate: SAMPLE_RATE,
+    maxChunkSec: SENSE_FINAL_MAX_CHUNK_SEC,
+    minChunkSec: SENSE_FINAL_MIN_CHUNK_SEC,
+  })
+  if (chunks.length <= 1) {
+    return normalizeAsrText(await runSenseDecode(pcm), language)
+  }
+  const parts: string[] = []
+  for (const chunk of chunks) {
+    const norm = normalizeAsrText(await runSenseDecode(chunk), language)
+    if (norm) parts.push(norm)
+  }
+  const joiner = language === 'en' || language === 'ko' ? ' ' : ''
+  return normalizeAsrText(parts.join(joiner), language)
+}
+
 function releaseSession(id: string, s: SegmentSession): void {
-  try { s.stream.free() } catch { /* ignore */ }
+  if (s.stream) {
+    try { s.stream.free() } catch { /* ignore */ }
+  }
   sessions.delete(id)
 }
 
@@ -134,14 +185,9 @@ function toFloat32LE(pcmBase64: string): Float32Array {
 }
 
 function decodeOnline(stream: OnlineStream): string {
-  const r = recognizerRef()
-  while (r.isReady(stream)) r.decode(stream)
-  return r.getResult(stream).text.trim()
-}
-
-function recognizerRef(): OnlineRecognizer {
   if (!recognizer) throw new Error('ASR recognizer is not initialized')
-  return recognizer
+  while (recognizer.isReady(stream)) recognizer.decode(stream)
+  return recognizer.getResult(stream).text.trim()
 }
 
 function feedVad(samples: Float32Array, s: SegmentSession): boolean {
@@ -174,30 +220,60 @@ function send(msg: LocalChildOutbound): void {
   if (process.connected) process.send?.(msg)
 }
 
+/**
+ * SenseVoice-only mode (ja/ko) live partials: periodically re-decode the most recent audio window
+ * in the worker thread. Stale results are dropped because the session is checked when the reply arrives.
+ */
+function maybeStartSensePartial(streamId: string, s: SegmentSession): void {
+  const cfg = config
+  if (!cfg || !senseWorker || s.stream || s.finalized || s.sensePartialBusy) return
+  const since = s.samples - s.sensePartialTriggeredSamples
+  const first = s.sensePartialTriggeredSamples === 0
+  if (first ? s.samples < SENSE_PARTIAL_FIRST_SAMPLES : since < SENSE_PARTIAL_STEP_SAMPLES) return
+  s.sensePartialBusy = true
+  s.sensePartialTriggeredSamples = s.samples
+  const all = concatFloat32(s.chunks)
+  const total = Math.min(all.length, s.samples)
+  const windowStart = Math.max(0, total - SENSE_PARTIAL_WINDOW_SAMPLES)
+  const pcm = all.slice(windowStart, total)
+  void runSenseDecode(pcm).then(raw => {
+    if (sessions.get(streamId) !== s || s.finalized) return
+    s.sensePartialBusy = false
+    const text = normalizeAsrText(raw, cfg.language)
+    if (!text) return
+    s.lastText = text
+    send({ kind: 'partial', streamId, text, speaking: s.lastSpeaking, silenceMs: s.lastSilenceMs })
+  }).catch(() => {
+    if (sessions.get(streamId) === s) s.sensePartialBusy = false
+  })
+}
+
 async function handleRequest(msg: LocalChildRequest): Promise<void> {
   try {
     switch (msg.kind) {
       case 'init': {
         const cfg = msg.config
-        // Build new recognizer before freeing old one.
-        const created = sherpa.createOnlineRecognizer({
-          featConfig: { sampleRate: 16000, featureDim: 80 },
-          modelConfig: {
-            transducer: { encoder: cfg.encoder, decoder: cfg.decoder, joiner: cfg.joiner },
-            tokens: cfg.tokens,
-            numThreads: 1,
-            provider: 'cpu',
-            debug: 0,
-            modelType: 'zipformer2',
-          },
-          decodingMethod: 'greedy_search',
-          enableEndpoint: 0,
-        }) as OnlineRecognizer
+        // Build new recognizer before freeing the old one. SenseVoice-only languages skip the streaming model.
+        let created: OnlineRecognizer | null = null
+        if (cfg.streamingEnabled) {
+          created = sherpa.createOnlineRecognizer({
+            featConfig: { sampleRate: 16000, featureDim: 80 },
+            modelConfig: {
+              transducer: { encoder: cfg.encoder, decoder: cfg.decoder, joiner: cfg.joiner },
+              tokens: cfg.tokens,
+              numThreads: 1,
+              provider: 'cpu',
+              debug: 0,
+              modelType: 'zipformer2',
+            },
+            decodingMethod: 'greedy_search',
+            enableEndpoint: 0,
+          }) as OnlineRecognizer
+        }
         const oldRec = recognizer
         recognizer = created
-        for (const [id, s] of sessions) {
-          releaseSession(id, s)
-        }
+        for (const [id, s] of sessions) releaseSession(id, s)
+        sessions.clear()
         if (oldRec) { try { oldRec.free() } catch { /* ignore */ } }
         if (vad) { try { vad.free() } catch { /* ignore */ } }
         vad = sherpa.createVad({
@@ -217,82 +293,112 @@ async function handleRequest(msg: LocalChildRequest): Promise<void> {
         })
         config = cfg
         if (cfg.useSenseVoice && cfg.senseModel && cfg.senseTokens) {
-          try { await ensureSenseWorker(cfg) } catch (err) {
-            send({ kind: 'reply', id: msg.id, ok: true, data: { senseAvailable: false, warning: err instanceof Error ? err.message : String(err) } })
+          try {
+            await ensureSenseWorker(cfg)
+          } catch (err) {
+            const warning = err instanceof Error ? err.message : String(err)
+            if (!cfg.streamingEnabled) {
+              send({ kind: 'reply', id: msg.id, ok: false, errorCode: 'asr_sense_unavailable', errorMessage: `日语/韩语本地识别依赖 SenseVoice，但初始化失败：${warning}` })
+              return
+            }
+            send({ kind: 'reply', id: msg.id, ok: true, data: { senseAvailable: false, warning } })
             return
           }
+        } else if (!cfg.streamingEnabled) {
+          send({ kind: 'reply', id: msg.id, ok: false, errorCode: 'asr_sense_required', errorMessage: '日语/韩语本地识别需要启用并使用 SenseVoice' })
+          return
         }
         send({ kind: 'reply', id: msg.id, ok: true, data: { senseAvailable: Boolean(senseWorker) } })
         return
       }
       case 'feed': {
-        if (!recognizer || !config) throw new Error('ASR not initialized')
+        if (!config) throw new Error('ASR not initialized')
+        if (config.streamingEnabled && !recognizer) throw new Error('ASR not initialized')
         const samples = toFloat32LE(msg.pcmBase64)
         let s = sessions.get(msg.streamId)
         if (!s) {
           vad?.reset()
           s = {
-            stream: recognizer.createStream(),
+            stream: recognizer ? recognizer.createStream() : null,
             chunks: [],
             samples: 0,
             vadRem: new Float32Array(0),
-            vadBufSamples: 0,
             lastText: '',
+            lastSpeaking: false,
+            lastSilenceMs: 0,
             lastVoiceSample: -1,
             lastPartialAt: 0,
             hadSpeech: false,
             finalized: false,
+            sensePartialBusy: false,
+            sensePartialTriggeredSamples: 0,
           }
           sessions.set(msg.streamId, s)
         }
-        if (s.samples < MAX_STREAM_SAMPLES) {
+        if (s.samples < MAX_STREAM_SAMPLES && samples.length > 0) {
           s.chunks.push(samples)
           s.samples += samples.length
-          s.stream.acceptWaveform(SAMPLE_RATE, samples)
+          if (s.stream) s.stream.acceptWaveform(SAMPLE_RATE, samples)
         }
-        const text = decodeOnline(s.stream)
-        s.lastText = text
+        if (s.stream) {
+          s.lastText = decodeOnline(s.stream)
+        }
         const speaking = feedVad(samples, s)
         const silenceMs = s.lastVoiceSample >= 0 ? Math.max(0, Math.round(((s.samples - s.lastVoiceSample) / SAMPLE_RATE) * 1000)) : 0
-        const now = Date.now()
-        send({ kind: 'partial', streamId: msg.streamId, text, speaking, silenceMs })
-        s.lastPartialAt = now
-        send({ kind: 'reply', id: msg.id, ok: true, data: { text, silenceMs, speaking } })
+        s.lastSpeaking = speaking
+        s.lastSilenceMs = silenceMs
+        send({ kind: 'partial', streamId: msg.streamId, text: s.lastText, speaking, silenceMs })
+        s.lastPartialAt = Date.now()
+        maybeStartSensePartial(msg.streamId, s)
+        send({ kind: 'reply', id: msg.id, ok: true, data: { text: s.lastText, silenceMs, speaking } })
         return
       }
       case 'final': {
-        if (!recognizer || !config) throw new Error('ASR not initialized')
+        if (!config) throw new Error('ASR not initialized')
         const s = sessions.get(msg.streamId)
         if (!s) {
           send({ kind: 'reply', id: msg.id, ok: true, data: { text: '', refinedBySenseVoice: false, durationMs: 0 } })
           return
         }
+        s.finalized = true
         const durationMs = Math.round((s.samples / SAMPLE_RATE) * 1000)
-        const capSamples = Math.min(s.samples, MAX_STREAM_SAMPLES)
-        const pcm = concatFloat32(s.chunks).slice(0, capSamples)
-        let text = ''
+        const pcm = concatFloat32(s.chunks).slice(0, MAX_STREAM_SAMPLES)
+        const stream = s.stream
+        const hadSpeech = s.hadSpeech
+        let text = s.lastText
         try {
-          const padSamples = Math.round(config.finalizePadSec * SAMPLE_RATE)
-          if (padSamples > 0) s.stream.acceptWaveform(SAMPLE_RATE, new Float32Array(padSamples))
-          s.stream.inputFinished()
-          while (recognizer.isReady(s.stream)) recognizer.decode(s.stream)
-          text = recognizer.getResult(s.stream).text.trim()
+          if (stream && recognizer) {
+            try {
+              const padSamples = Math.round(config.finalizePadSec * SAMPLE_RATE)
+              if (padSamples > 0) stream.acceptWaveform(SAMPLE_RATE, new Float32Array(padSamples))
+              stream.inputFinished()
+              while (recognizer.isReady(stream)) recognizer.decode(stream)
+              text = recognizer.getResult(stream).text.trim() || text
+            } catch {
+              // Fall back to the latest streaming partial.
+            }
+          }
         } finally {
           releaseSession(msg.streamId, s)
         }
         let refined = false
-        if (config.useSenseVoice && senseWorker && s.hadSpeech) {
+        if (config.useSenseVoice && senseWorker && pcm.length > 0 && (hadSpeech || !stream)) {
           try {
-            const refinedText = await runSenseDecode(pcm)
+            const refinedText = await decodeFinalWithSense(pcm, config.language)
             if (refinedText.trim()) {
               text = refinedText.trim()
               refined = true
             }
           } catch {
-            // Fall back to streaming text on SenseVoice failure.
+            // Fall back to streaming / last SenseVoice partial text.
           }
         }
-        send({ kind: 'reply', id: msg.id, ok: true, data: { text, refinedBySenseVoice: refined, durationMs } })
+        send({
+          kind: 'reply',
+          id: msg.id,
+          ok: true,
+          data: { text: normalizeAsrText(text, config.language), refinedBySenseVoice: refined, durationMs },
+        })
         return
       }
       case 'reset': {

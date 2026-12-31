@@ -105,11 +105,27 @@ Agent Loop 基于 OpenAI 兼容 `POST {baseUrl}/chat/completions`（SSE 流式 +
 
 ### 语音识别后端（4 选 1）
 1. **`local`（默认，离线免 Key）**
-   - 独立子进程 `dist/asr/local-child.mjs` 运行 `sherpa-onnx`（WASM 版，不依赖外部原生 `.node` 安装脚本）：
-     - 中文：`zipformer-zh-int8-2025-06-30` 流式识别 + Silero VAD 端点检测；定稿时若开启 `useSenseVoice`（默认开），交给 `sense-worker.mjs` worker 线程跑 SenseVoice 重解码（补标点 + ITN 数字逆正则化）。
-     - 英文：切 `localLanguage` 为 `en` 后自动下载 Kroko 英文流式模型（尾垫 1.5s）。
+   - 独立子进程 `dist/asr/local-child.mjs` 运行 `sherpa-onnx`（WASM 版，不依赖外部原生 `.node` 安装脚本），支持 **中 / 英 / 日 / 韩** 四语种（在设置的「识别语言」选择）：
+     - **中文 `zh`**：`zipformer-zh-int8-2025-06-30` 流式识别 + Silero VAD 端点检测；句末若开启 `useSenseVoice`（默认开）交给 `sense-worker.mjs` worker 线程跑 SenseVoice 定稿，**显式传 `language=zh`**（不再用易误判的 `auto`），补标点 + ITN 数字正则化。
+     - **英文 `en`**：自动下载 Kroko 英文流式模型（尾垫 1.5s）+ SenseVoice `language=en` 定稿。
+     - **日语 `ja` / 韩语 `ko`**：本地没有对应的流式 zipformer 模型，切换后自动启用并锁定 SenseVoice；worker 线程每约 1 秒对最近 14 秒音频做**增量重解码**输出实时预览（`streamingEnabled=false`），定稿传 `language=ja` / `language=ko`。无需额外下载模型。
+     - **长音频分段解码**：一次口述最长 55 秒时不再把整段塞给 SenseVoice 单次解码，而是先在 `[3s, 8s]` 窗口内找能量最低的停顿点切块，再逐块解码、合并结果，显著改善长句的准确率与标点。
+     - **韩语粘连修正**：SenseVoice 韩语常把助词/词尾拆成独立空格 token（如 `안녕 하 세요`），`normalizeAsrText` 会把 `은/는/이/가/을/를/…/입니다/하세요/습니다` 等已知后附着成分并回前一词（`안녕하세요`），避免韩语断句切在词中间。
      - 子进程 `fork` 环境变量使用白名单（只保留 PATH/SystemRoot/TEMP 等系统必需变量，剔除一切 API Key / Token），崩溃或超时不会拖垮主 HTTP/WS 服务。
    - 模型存于 `models/` 目录，全部按上游固定 SHA256 校验（带 `.part` 断点续传、`huggingface.co` ↔ `hf-mirror.com` 自动切换与重定向域名白名单）。首次访问 HuggingFace 慢时在设置里把「模型源」改为 `https://hf-mirror.com`。
+
+### 多语言上下文断句与分段字幕（`src/asr/sentences.ts`）
+- **目标**：不让一段很长的口述识别结果在字幕条/消息里塌成一整条“超长单段字幕”。
+- **硬切句**：先按句末标点（`。！？!?…；;` 与英文句点）切句，并把 `」』）】”` 等右括号/引号留在前一句；英文句点自动避开缩写（`Mr.` / `Dr.` / `etc.` / `U.S.` 等）和小数/版本号（`3.14`、`1.2.3`）；中文/日文、韩文按行切分。
+- **长句上下文切分**：超过软上限（中 28 字 / 日 26 字 / 韩 44 字 / 英 90 字符）时，优先按逗号/顿号等子句标点聚合成行；仍超长则按语言线索切：
+  - 日语：接续助词与助词后（`て/で/が/し/に/を/は/も/…`）、接续词前（`でも/しかし/だから/それで/ところが/また/…`）、`ので/のに/けど/ながら/たら/ば/…` 等连续助词后，避免把句尾标点切到下一行开头；不会切断英文单词或数字。
+  - 中文：`的/了/着/过/吗/呢/…` 后，`但是/所以/因为/如果/虽然/而且/然后/…` 前；无标点的长串也能在合理语义边界断开。
+  - 韩语：只在空格（어절）处切，优先在 `요/니다/니까/는데/지만/면/서/고` 等词尾后、`그래서/하지만/그런데/그리고/…` 等接续词前。
+  - 英文：只在空格处切，优先逗号后与 `and/but/so/because/which/when/if/…` 等连词前，绝不截断单词。
+- **拒绝碎尾**：尾部过短的行会与上一行合并（合并后不超软上限的 1.3 倍），避免出现 1~2 个字的碎片行。
+- **生效位置**：
+  - `asr_partial` / `asr_final` / `auto_submit_pending` / `turn_started` 均附带 `segments`（句子数组）；前端字幕条渲染为最多 4 行的多行堆叠字幕（历史句淡显、最新句高亮，超出部分显示“前面还有 N 句”），用户消息气泡也按句换行。
+  - 自动提交合并窗口拼接两段识别结果时按语言选择连接符（中文 `，`、日语 `。`、英文 `. `、韩语空格）。
 2. **`openai`（OpenAI 兼容）**
    - 默认 Groq `whisper-large-v3-turbo` 端点，也可填硅基流动或任意 `/audio/transcriptions` 兼容接口。**带 API Key 时强制 HTTPS**，防止明文泄露 Key。
 3. **`dashscope`（阿里云百炼同步 ASR）**
@@ -152,10 +168,12 @@ Set-Location -LiteralPath "G:\Agent Work\软件开发\asr harness"
 
 pnpm run typecheck     # tsc --noEmit（服务端 + 子进程 + 前端）
 pnpm run build         # esbuild 打包 dist/（原子替换，避免 Windows 文件锁半写）
-pnpm run test          # vitest 单元测试（25 个用例）
+pnpm run test          # vitest 单元测试（38 个用例，含多语言上下文断句与音频分块）
 pnpm run e2e:mock      # 真实子进程端到端：mock LLM SSE -> 工具调用 -> 多轮 -> 中途打断 + token/Origin 鉴权
-pnpm run prefetch -- --mirror --sense   # 命令行预下载模型（可加 --en 下载英文模型）
-pnpm run smoke:asr     # 真实 fork dist/asr/local-child.mjs，合成中文语音并做离线识别冒烟
+pnpm run prefetch -- --mirror --sense   # 命令行预下载模型（可加 --en 下载英文模型；日语/韩语复用 SenseVoice，无需额外模型）
+pnpm run smoke:asr -- --lang zh         # 真实 fork dist/asr/local-child.mjs，合成中文语音并做流式+定稿冒烟
+pnpm run smoke:asr -- --lang ja         # 日语 SenseVoice-only：验证增量 partial + 定稿（可加 --text "自定义句子" 测长句）
+pnpm run smoke:asr -- --lang ko         # 韩语 SenseVoice-only 冒烟
 pnpm start             # 启动服务并自动打开浏览器
 ```
 
@@ -180,5 +198,6 @@ pnpm start             # 启动服务并自动打开浏览器
 - **麦克风按钮点了没反应/提示不支持**：检查是否用 `http://127.0.0.1` 打开（不是局域网 IP 或其他域名），以及 Windows 隐私设置里允许桌面应用/浏览器访问麦克风。
 - **页面提示 401 / 访问令牌无效**：关闭旧标签页，复制当前命令行窗口最新打印的带 `?token=` 完整 URL。
 - **本地 ASR 首次点麦克风一直“模型加载中”**：首次需下载模型（中文+VAD 约 160MB，SenseVoice 约 228MB），设置面板可查看模型缓存状态或手动点「准备/下载本地模型」。下载慢时在「模型源」填 `https://hf-mirror.com` 保存。也可提前跑 `pnpm run prefetch -- --mirror --sense`。
+- **日语 / 韩语识别**：在设置里把「识别语言」切到 `日本語` 或 `한국어` 并保存即可（会自动勾选并锁定 SenseVoice，无需下载额外流式模型）；如果之前中文识别不准，确认语言不是停在 `zh`，因为定稿已改为按所选语言显式解码而非 `auto`。
 - **Edge TTS 报错/无声音**：Edge TTS 依赖微软在线接口，偶发限流时设置里重试或临时切换 `openai` TTS；浏览器自动播放限制时先点一下页面再试。
 - **Node 版本不对（报错缺少特性或引擎警告）**：确认 `where node` 第一个结果是 `%LOCALAPPDATA%\nodejs\node.exe`（v24）或 `C:\Program Files\nodejs\node.exe`，而不是某些 Agent 工具内置的旧 Node 目录。

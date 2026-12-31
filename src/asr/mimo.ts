@@ -33,7 +33,7 @@ export function mimoAudioFormat(mimeType: string): 'mp3' | 'wav' {
 
 export function mimoLanguage(language: string): string {
   const code = (language || '').trim().toLowerCase().split('-', 1)[0]
-  if (code === 'zh' || code === 'en') return code
+  if (code === 'zh' || code === 'en' || code === 'ja' || code === 'ko') return code
   return 'auto'
 }
 

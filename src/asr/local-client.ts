@@ -121,7 +121,7 @@ export class LocalAsrClient {
 
   async finalize(streamId: string): Promise<LocalFinalResult> {
     if (!this.child || !this.currentConfig) throw new AppError('asr_not_ready', 'Local ASR not ready')
-    const data = await this.rpc({ kind: 'final', id: 0, streamId }, 35_000)
+    const data = await this.rpc({ kind: 'final', id: 0, streamId }, 60_000)
     return data as LocalFinalResult
   }
 
@@ -221,6 +221,8 @@ function sameConfig(a: LocalChildInitConfig, b: LocalChildInitConfig): boolean {
     a.tokens === b.tokens &&
     a.vadModel === b.vadModel &&
     a.language === b.language &&
+    a.streamingEnabled === b.streamingEnabled &&
+    a.senseLanguage === b.senseLanguage &&
     a.silenceMs === b.silenceMs &&
     a.useSenseVoice === b.useSenseVoice &&
     a.senseITN === b.senseITN &&

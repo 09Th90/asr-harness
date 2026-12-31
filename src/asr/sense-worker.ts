@@ -16,7 +16,7 @@ interface OfflineRecognizer {
   free(): void
 }
 
-const data = workerData as { model: string; tokens: string; itn: boolean }
+const data = workerData as { model: string; tokens: string; itn: boolean; language?: string }
 const sherpa = sherpa_onnx as unknown as {
   createOfflineRecognizer(config: Record<string, unknown>): OfflineRecognizer
 }
@@ -29,11 +29,11 @@ function getRecognizer(): OfflineRecognizer {
       modelConfig: {
         senseVoice: {
           model: data.model,
-          language: 'auto',
+          language: data.language || 'auto',
           useInverseTextNormalization: data.itn ? 1 : 0,
         },
         tokens: data.tokens,
-        numThreads: 2,
+        numThreads: 1,
         provider: 'cpu',
         debug: 0,
       },
