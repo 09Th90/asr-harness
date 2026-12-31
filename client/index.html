@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ASR Harness 语音助手</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">🎙️</span>
+      <span class="title">语音 Agent</span>
+      <span class="status-pill" id="statusPill"><span class="dot" id="statusDot"></span><span id="statusText">未连接</span></span>
+      <span class="model-badge" id="asrBadge">本地 ASR</span>
+    </div>
+    <div class="top-actions">
+      <button class="btn ghost" id="clearBtn" title="清空多轮会话记忆">新对话</button>
+      <button class="btn ghost" id="settingsBtn">设置</button>
+    </div>
+  </header>
+
+  <section class="subtitle-strip" id="subtitleBar">
+    <span class="subtitle-label">识别</span>
+    <span class="subtitle-text" id="subtitleText">点击麦克风开始说话，或在下方输入文字指令</span>
+  </section>
+
+  <main class="chat-log" id="chatLog">
+    <div class="empty-hint" id="emptyHint">
+      <h2>用语音指挥你的 Agent</h2>
+      <p>直接说「帮我看看工作区里有哪些文件」「查一下现在的系统时间」「在当前目录新建一个 hello.txt」。</p>
+      <p class="hint-sub">支持工具自动执行与语音朗读 · 高危命令需你确认 · 可随时开口或按 Esc 打断</p>
+    </div>
+  </main>
+
+  <section class="composer-bar">
+    <div class="mic-row">
+      <button class="btn primary mic-btn" id="micBtn">🎙 开始说话</button>
+      <select id="modeSelect" class="select compact" title="麦克风交互模式">
+        <option value="toggle">持续对话</option>
+        <option value="hold">按住说话</option>
+        <option value="once">单轮问答</option>
+      </select>
+      <button class="btn danger-outline" id="interruptBtn" title="快捷键 Esc">打断 Esc</button>
+      <span class="workspace-tip" id="workspaceTip"></span>
+    </div>
+    <div class="input-row">
+      <textarea id="inputBox" rows="1" placeholder="也可以直接输入文字指令，回车发送（Shift+Enter 换行）"></textarea>
+      <button class="btn primary" id="sendBtn">发送</button>
+    </div>
+  </section>
+
+  <div class="modal-mask hidden" id="confirmModal">
+    <div class="modal">
+      <h3>⚠ 需要确认执行</h3>
+      <p class="confirm-reason" id="confirmReason"></p>
+      <pre class="confirm-args" id="confirmArgs"></pre>
+      <div class="modal-actions">
+        <button class="btn" id="confirmReject">拒绝</button>
+        <button class="btn primary" id="confirmApprove">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <aside class="settings-drawer hidden" id="settingsDrawer">
+    <div class="drawer-header">
+      <h2>设置</h2>
+      <button class="btn ghost" id="drawerClose">✕</button>
+    </div>
+    <div class="drawer-body">
+      <details class="cfg-section" open>
+        <summary>LLM 模型</summary>
+        <label>API 地址 (Base URL)<input id="cfg-llmBaseUrl" type="text" placeholder="https://api.deepseek.com" /></label>
+        <label>模型名称<input id="cfg-llmModel" type="text" placeholder="deepseek-chat" /></label>
+        <label>API Key</label>
+        <div class="key-row">
+          <input id="cfg-llmKey" type="password" placeholder="输入新密钥以修改" autocomplete="off" />
+          <span class="key-mask" id="keyStatus-llm"></span>
+          <button type="button" class="btn small ghost clear-key" data-key="llm" id="clearKey-llm">清除</button>
+        </div>
+        <div class="grid-2">
+          <label>最大工具步数<input id="cfg-maxSteps" type="number" min="1" max="30" /></label>
+          <label>工作区人设文件<select id="cfg-loadProfile"><option value="false">不加载</option><option value="true">加载 IDENTITY/USER.md</option></select></label>
+        </div>
+        <label>附加系统要求<textarea id="cfg-extraPrompt" rows="2" placeholder="例如：回复尽量控制在两句话内"></textarea></label>
+        <div class="row-actions">
+          <button type="button" class="btn small" id="testLlmBtn">测试 LLM 连接</button>
+          <span class="inline-result" id="llmTestResult"></span>
+        </div>
+      </details>
+
+      <details class="cfg-section" open>
+        <summary>语音识别 (ASR)</summary>
+        <label>识别后端
+          <select id="cfg-asrBackend">
+            <option value="local">本地流式 ASR（离线免 Key）</option>
+            <option value="openai">OpenAI 兼容（Groq / 硅基流动 / 自定义）</option>
+            <option value="dashscope">阿里云百炼同步 ASR</option>
+            <option value="mimo">小米 MiMo ASR</option>
+          </select>
+        </label>
+
+        <div id="group-local">
+          <div class="grid-2">
+            <label>流式模型语言
+              <select id="cfg-localLang"><option value="zh">中文（中英混说）</option><option value="en">英文 Kroko</option></select>
+            </label>
+            <label>模型源
+              <select id="cfg-modelHost"><option value="https://huggingface.co">huggingface.co</option><option value="https://hf-mirror.com">hf-mirror.com 镜像</option></select>
+            </label>
+          </div>
+          <label class="check"><input id="cfg-useSenseVoice" type="checkbox" /> 使用 SenseVoice 离线定稿（带标点 / ITN）</label>
+          <label class="check"><input id="cfg-senseITN" type="checkbox" /> SenseVoice 数字与标点逆文本规范化 (ITN)</label>
+          <div class="row-actions">
+            <button type="button" class="btn small" id="prepareModelsBtn">预下载本地模型</button>
+            <span class="inline-result" id="modelStatusLine"></span>
+          </div>
+          <progress id="modelProgressBar" value="0" max="100" class="progress hidden"></progress>
+        </div>
+
+        <div id="group-openai" class="hidden">
+          <label>转写接口 Endpoint<input id="cfg-asrOpenaiEndpoint" type="text" /></label>
+          <label>模型名称<input id="cfg-asrOpenaiModel" type="text" /></label>
+          <div class="key-row">
+            <input id="cfg-asrOpenaiKey" type="password" placeholder="API Key（本地免 Key 服务可留空）" autocomplete="off" />
+            <span class="key-mask" id="keyStatus-asrOpenai"></span>
+            <button type="button" class="btn small ghost clear-key" data-key="asrOpenai" id="clearKey-asrOpenai">清除</button>
+          </div>
+        </div>
+
+        <div id="group-dashscope" class="hidden">
+          <label>百炼 Host<input id="cfg-dashscopeHost" type="text" /></label>
+          <label>模型（须为同步模型）<input id="cfg-dashscopeModel" type="text" placeholder="qwen3-asr-flash" /></label>
+          <div class="key-row">
+            <input id="cfg-dashscopeKey" type="password" placeholder="DashScope API Key" autocomplete="off" />
+            <span class="key-mask" id="keyStatus-asrDashscope"></span>
+            <button type="button" class="btn small ghost clear-key" data-key="asrDashscope" id="clearKey-asrDashscope">清除</button>
+          </div>
+        </div>
+
+        <div id="group-mimo" class="hidden">
+          <label>模型名称<input id="cfg-mimoModel" type="text" placeholder="mimo-v2.5-asr" /></label>
+          <div class="key-row">
+            <input id="cfg-asrMimoKey" type="password" placeholder="MiMo Token Plan / API Key" autocomplete="off" />
+            <span class="key-mask" id="keyStatus-asrMimo"></span>
+            <button type="button" class="btn small ghost clear-key" data-key="asrMimo" id="clearKey-asrMimo">清除</button>
+          </div>
+        </div>
+
+        <label>静音断句时长 (ms)<input id="cfg-silenceMs" type="number" min="500" max="5000" step="100" /></label>
+        <label>识别后词表替换（每行：错误词1,错误词2 =&gt; 正确词）<textarea id="cfg-replacements" rows="3" placeholder="阿巴斯 => ASR&#10;哈尼斯 => Harness"></textarea></label>
+      </details>
+
+      <details class="cfg-section">
+        <summary>口述润色 (可选)</summary>
+        <label class="check"><input id="cfg-polishEnabled" type="checkbox" /> 开启 LLM 口述整理（去口头禅、纠术语，15s 超时回退原文）</label>
+        <label>润色模型 Base URL（留空沿用主 LLM）<input id="cfg-polishBaseUrl" type="text" /></label>
+        <label>润色模型名（留空沿用主 LLM）<input id="cfg-polishModel" type="text" /></label>
+      </details>
+
+      <details class="cfg-section" open>
+        <summary>语音朗读 (TTS)</summary>
+        <label class="check"><input id="cfg-ttsEnabled" type="checkbox" /> 开启语音朗读</label>
+        <label>TTS 引擎
+          <select id="cfg-ttsEngine">
+            <option value="edge">Edge TTS（免费免 Key）</option>
+            <option value="openai">OpenAI 兼容 /audio/speech</option>
+          </select>
+        </label>
+        <div id="group-edgeTts">
+          <label>音色
+            <select id="cfg-ttsVoice">
+              <option value="zh-CN-XiaoxiaoNeural">晓晓（女声，温柔自然）</option>
+              <option value="zh-CN-XiaoyiNeural">晓伊（女声，活泼）</option>
+              <option value="zh-CN-YunxiNeural">云希（男声，少年感）</option>
+              <option value="zh-CN-YunjianNeural">云健（男声，沉稳）</option>
+              <option value="zh-CN-liaoning-XiaobeiNeural">晓北（东北女声）</option>
+              <option value="zh-CN-shaanxi-XiaoniNeural">晓妮（陕西女声）</option>
+              <option value="en-US-JennyNeural">Jenny（英文女声）</option>
+              <option value="en-US-ChristopherNeural">Christopher（英文男声）</option>
+            </select>
+          </label>
+        </div>
+        <div id="group-openaiTts" class="hidden">
+          <label>Base URL<input id="cfg-openaiTtsBaseUrl" type="text" /></label>
+          <label>模型<input id="cfg-openaiTtsModel" type="text" /></label>
+          <label>音色<input id="cfg-openaiTtsVoice" type="text" /></label>
+          <div class="key-row">
+            <input id="cfg-openaiTtsKey" type="password" placeholder="OpenAI 兼容 TTS Key" autocomplete="off" />
+            <span class="key-mask" id="keyStatus-ttsOpenai"></span>
+            <button type="button" class="btn small ghost clear-key" data-key="ttsOpenai" id="clearKey-ttsOpenai">清除</button>
+          </div>
+        </div>
+        <label>语速 / Rate：<span id="ttsRateVal">1.0</span>
+          <input id="cfg-ttsRate" type="range" min="0.6" max="1.6" step="0.05" />
+        </label>
+        <button type="button" class="btn small" id="testTtsBtn">试听当前音色</button>
+      </details>
+
+      <details class="cfg-section" open>
+        <summary>Agent 与安全</summary>
+        <label>工作区根目录（工具允许访问的目录）<input id="cfg-workspaceRoot" type="text" /></label>
+        <label class="check"><input id="cfg-autoSubmit" type="checkbox" /> 识别定稿后自动发送给 Agent（关闭则写入下方输入框作为草稿）</label>
+        <label>自动发送合并窗口 (毫秒，期间再次开口会合并到同一句)<input id="cfg-autoSubmitDelayMs" type="number" min="0" max="10000" step="100" /></label>
+        <label class="check"><input id="cfg-bargeIn" type="checkbox" /> 开启播放中自动开口打断（需浏览器原生回声消除 AEC）</label>
+        <label class="check"><input id="cfg-confirmDangerous" type="checkbox" /> 危险命令执行前弹出确认</label>
+        <label>命令超时 (秒)<input id="cfg-commandTimeoutSec" type="number" min="1" max="120" /></label>
+      </details>
+    </div>
+    <div class="drawer-footer">
+      <button class="btn" id="cancelSettingsBtn">取消</button>
+      <button class="btn primary" id="saveSettingsBtn">保存设置</button>
+    </div>
+  </aside>
+
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

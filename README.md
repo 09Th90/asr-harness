@@ -1,0 +1,184 @@
+# ASR Harness 语音助手
+
+一个完全独立运行的「**ASR + 自建 Agent Loop + TTS 语音朗读**」语音 Agent，落地于：
+
+```
+G:\Agent Work\软件开发\asr harness
+```
+
+- **不依赖 DeepSeek Harness 本体**，不做 DSH 插件，也不往任何外部聊天框塞草稿。
+- 代码级借鉴并改造了本地两个开源仓库：
+  - `G:\dsh-voice-mode`：本地 sherpa-onnx 流式 ASR 子进程隔离、固定 SHA256 模型清单、Edge TTS 与 epoch 取消队列、AEC/预录环打断思路、词表替换。
+  - `G:\dsh-ears`：OpenAI 兼容 / 百炼 DashScope / 小米 MiMo 三个云 ASR 适配器、LLM 口述润色提示词（只润色不执行）。
+- 完整第三方版权与许可声明见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。
+
+---
+
+## 1. 一分钟启动
+
+### 方式 A：双击启动（推荐）
+双击项目根目录下的 **`启动语音助手.cmd`**。
+
+- 首次运行若没有 `dist\`，脚本会自动调用 pnpm（或 npm）安装依赖并构建。
+- 脚本自动把 `%LOCALAPPDATA%\nodejs` 和 `C:\Program Files\nodejs` 加到 `PATH` 最前面，避免误用其他运行时自带的旧 Node。
+- 启动成功后会自动打开默认浏览器，并在黑色命令行窗口打印：
+  ```
+  浏览器访问（含本次令牌）: http://127.0.0.1:17931/?token=<本次随机令牌>
+  ```
+
+### 方式 B：命令行启动
+在项目目录（路径含空格，命令里务必加引号）执行：
+
+```powershell
+# 使用系统 Node（v24 已实测）与 pnpm
+$env:Path = "$env:LOCALAPPDATA\nodejs;" + $env:Path
+Set-Location -LiteralPath "G:\Agent Work\软件开发\asr harness"
+
+pnpm install --ignore-scripts
+pnpm run build
+pnpm run prefetch -- --mirror --sense   # 可选：预下载中文流式模型 + VAD + SenseVoice（约 390MB）；本机 models/ 已全部预下载并校验通过
+pnpm start
+```
+
+> 本机 `models/` 目录已预置并通过 SHA256 校验：中文流式 Zipformer（int8）、Silero VAD、SenseVoice 多语种模型（用于句末标点与 ITN 数字规范化），**开箱即可离线语音识别，无需再联网下载模型**。若在新机器全新部署，不带 `--sense` 则只下载前两者（约 162MB）。下载支持断点续传、单镜像 4 次断流自动重试与 hf-mirror 镜像自动回退。
+
+> `--ignore-scripts` 说明：`msedge-tts@2.1.1` 带了一个强制 `npx only-allow pnpm` 的 preinstall 脚本，而本项目仅使用 Node/浏览器运行所需的预编译产物（`sherpa-onnx@2.0.4` 在 Node 侧运行其自带运行时，单线程 WASM，无需本地 C++ 编译），因此统一加 `--ignore-scripts` 安装。
+
+### 环境要求
+- Node.js **≥ 22.19**（本机 `C:\Users\LENOVO\AppData\Local\nodejs\node.exe` 为 v24.20.0，已实测通过）。
+- 浏览器：最新版 **Edge 或 Chrome**（需要支持 AudioWorklet、`getUserMedia`、`echoCancellation`）。
+- 访问地址：`http://127.0.0.1:17931/?token=...`（127.0.0.1 属于安全上下文，允许麦克风权限；无需 HTTPS）。
+
+---
+
+## 2. 最小可用配置（只需一个 LLM Key）
+
+1. 打开设置面板（右上角「设置」），在 **大模型 (LLM)** 区域：
+   - `Base URL` 默认 `https://api.deepseek.com`（兼容任意 OpenAI 兼容 `/chat/completions` 服务：通义百炼兼容模式、Kimi、硅基流动、本地 Ollama `/v1` 等）。
+   - `Model` 默认 `deepseek-chat`。
+   - `API Key` 填入你的密钥，点击「保存设置」。
+2. 也可以点设置里的「测试 LLM 连接」验证密钥与网络是否连通。
+3. 语音识别默认 **`local`（本地离线）**，无需 ASR 密钥；语音合成默认 **`edge`（微软在线 TTS，免 Key）**。
+4. 回到主界面点击 **「🎙 开始说话」**，允许浏览器麦克风权限，开始说话即可。
+
+### 密钥与配置文件存哪里
+- 普通设置：`data/settings.json`
+- API 密钥：`data/secrets.json`（`mode 0600`；Windows 下额外执行 `icacls /inheritance:r` 仅授权当前用户；HTTP 接口永远只返回掩码与 `configured: true/false`，绝不回传明文；错误消息会经 `redactSecrets` 脱敏）
+- 也支持 `.env`（参考 `.env.example`）或环境变量：`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`、`WORKSPACE_ROOT`、`TTS_ENABLED`（设为 `0`/`false` 关闭 TTS）。
+- 环境变量优先级高于界面保存的值（方便临时切换或测试隔离）。
+
+---
+
+## 3. 交互模式、打断与工具安全
+
+### 三种收音模式（主界面下拉框切换）
+| 模式 | 行为 |
+| --- | --- |
+| `toggle`（默认，持续对话） | 开启后持续收音；检测到说话且静音超过 `silenceMs`（默认 1500ms）自动断句识别。默认开启「自动提交」：停顿后先等 `autoSubmitDelayMs`（默认 800ms，可配置）合并窗口，期间再次开口会把两段话合并后再发给 Agent，避免连说两句互相打断。关闭「自动提交」时，识别结果写入输入框草稿，回车或点发送才提交。 |
+| `hold`（按住说话） | 鼠标按住麦克风按钮说话，松开即停止收音并立即定稿提交当前句。 |
+| `once`（单轮对话） | 说一句话后自动停止收音 → Agent 执行 → TTS 朗读，之后保持安静，不会自动继续收音，需手动再点麦克风。 |
+
+- 词表纠错：设置里可填 `原文1 | 别名 => 替换后`（每行一条），例如 `凝光 | 灵光 => 凝光`。拉丁词按整词边界大小写不敏感替换，词内空格可省略。
+- 口述润色（默认关闭）：开启后先经一次 LLM 整理（去口头禅、自我纠正只留最终意图；提示词明确「只润色不执行」），超时（默认 15s）或失败自动回退 ASR 原文。
+
+### 打断（Barge-in）与防自打断
+- **手动打断（任何情况下都可靠）**：按键盘 `Esc` 或点「打断」按钮——立即终止当前 TTS 播放、清空未播句队列、取消正在流的 LLM 请求和正在执行的工具。
+- **自动开口打断**：
+  - 浏览器 `getUserMedia` 默认开启 `echoCancellation` + `noiseSuppression`（关闭 AGC）。
+  - 前端播放 TTS 时：只有浏览器回报 `echoCancellation` 生效、且麦克风收到持续约 400ms 的较高能量语音（RMS 阈值）时，才会自动打断，并把预录环中打断前约 350ms 音频拼回新识别段，避免吃掉开头字。
+  - 如果浏览器未确认 AEC 生效（或戴耳机前外放回声较大），程序**不会用声音自动打断**，防止扬声器里 Agent 自己的声音把自己打断；此时请按 `Esc` 或点「打断」按钮。戴耳机是最干净的全双工体验。
+
+### 内置工具与二次确认
+Agent Loop 基于 OpenAI 兼容 `POST {baseUrl}/chat/completions`（SSE 流式 + `tools`），严格按 `tool_calls` ↔ `role: "tool"` 配对拼装，支持多工具并行、分片 `arguments` 重组、参数 JSON/zod 校验失败回喂自我修正、最大步数（默认 12）上限收尾，以及超出 token 预算时按「轮」压缩旧历史（不留孤儿 tool 消息）。
+
+内置工具：
+- `run_command`：在工作区根目录执行非交互式 PowerShell，默认超时 30s（单次最大 120s），输出首尾截断，支持 `AbortSignal` 终止子进程。只读命令（`Get-ChildItem`、`git status` 等）直接执行；删除文件/目录、`rm`、`git reset --hard`、`git clean -f`、`git push --force`、格式化/分区、注册表写入、强制结束进程、关机等命令触发 **弹窗二次确认**（显示完整命令，5 分钟未确认自动拒绝；点确认才执行，**纯语音说“确认”不会直接放行未弹窗的高危命令**）。
+- `read_file` / `write_file` / `list_dir`：路径解析（含最近现存父目录的真实路径校验）必须落在工作区根目录内，阻止 `..` 逃逸与符号链接/junction 逃逸。
+- `web_fetch`：HTTP/HTTPS 抓取，带超时和大小上限。
+- `get_time`、`memory_save` / `memory_recall`：本地时间与持久化记忆（存于 `data/memory.json`）。
+
+工作区根目录默认 `G:\Agent Work\软件开发`，可在设置里修改。若开启「加载工作区人设文件」（`loadProfile`，默认关闭），且工作区存在 `IDENTITY.md` / `USER.md`，会作为背景注入系统提示。
+
+---
+
+## 4. ASR 与 TTS 后端说明
+
+### 语音识别后端（4 选 1）
+1. **`local`（默认，离线免 Key）**
+   - 独立子进程 `dist/asr/local-child.mjs` 运行 `sherpa-onnx`（WASM 版，不依赖外部原生 `.node` 安装脚本）：
+     - 中文：`zipformer-zh-int8-2025-06-30` 流式识别 + Silero VAD 端点检测；定稿时若开启 `useSenseVoice`（默认开），交给 `sense-worker.mjs` worker 线程跑 SenseVoice 重解码（补标点 + ITN 数字逆正则化）。
+     - 英文：切 `localLanguage` 为 `en` 后自动下载 Kroko 英文流式模型（尾垫 1.5s）。
+     - 子进程 `fork` 环境变量使用白名单（只保留 PATH/SystemRoot/TEMP 等系统必需变量，剔除一切 API Key / Token），崩溃或超时不会拖垮主 HTTP/WS 服务。
+   - 模型存于 `models/` 目录，全部按上游固定 SHA256 校验（带 `.part` 断点续传、`huggingface.co` ↔ `hf-mirror.com` 自动切换与重定向域名白名单）。首次访问 HuggingFace 慢时在设置里把「模型源」改为 `https://hf-mirror.com`。
+2. **`openai`（OpenAI 兼容）**
+   - 默认 Groq `whisper-large-v3-turbo` 端点，也可填硅基流动或任意 `/audio/transcriptions` 兼容接口。**带 API Key 时强制 HTTPS**，防止明文泄露 Key。
+3. **`dashscope`（阿里云百炼同步 ASR）**
+   - 默认模型 `qwen3-asr-flash`；使用 `audio` dataURI 同步接口（不走异步文件转写/流式传输）。
+4. **`mimo`（小米 MiMo ASR）**
+   - 支持 Token Plan（`cn` / `sgp` / `ams` 集群）或自定义端点，通过 `input_audio` chat completions 形式识别。
+
+### TTS 后端
+- `edge`（默认，免 Key）：基于 `msedge-tts`，默认音色 `zh-CN-XiaoxiaoNeural`（晓晓），语速 0.5~2.0 可调；常见可换 `zh-CN-YunxiNeural`（云希，男声）、`zh-CN-XiaoyiNeural`（晓伊）。合成结果校验 MP3 帧头；不支持本地离线 TTS（预留接口位，未硬塞原生依赖）。
+- `openai`：OpenAI 兼容 `POST {baseUrl}/audio/speech`（可接 OpenAI、硅基流动等），带 Key 走 HTTPS。
+- 朗读前 `sanitizeForSpeech` 自动剔除 Markdown 代码围栏（读作“代码片段略过”）、长行内代码、URL、表格线、表情符号和 `*#` 标记；工具调用的 JSON 参数不朗读，只在界面卡片展示。
+
+---
+
+## 5. 架构与安全边界
+
+```text
+浏览器 (http://127.0.0.1:<port>/?token=...)
+ ├─ AudioWorklet 16kHz 单声道 PCM + 原生 AEC + 2s 预录环 + 外放回声门控
+ ├─ WebSocket /ws（二进制 PCM 上行；JSON 控制/字幕/工具事件/TTS 音频帧下行）
+ └─ 对话流、工具折叠卡、实时字幕、设置抽屉、危险命令确认弹窗
+                │
+Node 主服务 dist/index.js（只绑 127.0.0.1；Origin 白名单 + 随机 256-bit token；端口占用自动顺延 20 个）
+ ├─ ASR Router ── 本地独立子进程（zipformer 流式 + VAD + SenseVoice worker）/ 三个云端 ASR
+ ├─ 词表替换 → 可选 LLM 口述润色（超时回退原文）
+ ├─ Agent Loop（多轮上下文 + SSE tool_calls + 12 步上限 + AbortSignal + 确认挂起/恢复）
+ └─ 分句器 → TtsQueue（epoch 代际隔离，串行合成，打断即丢弃旧代音频）→ Edge / OpenAI TTS
+```
+
+- 服务只监听 `127.0.0.1`。每次启动生成 32 字节随机 token；REST `/api/*` 和 WebSocket 升级均校验 Origin（仅允许本服务端口的 localhost/127.0.0.1）与 token（URL query 或 `Authorization: Bearer`），防恶意网页跨站连本机端口执行命令（CSRF/DNS Rebinding）。
+- 前端拿到 URL `?token=` 后存进 `sessionStorage` 并立即用 `history.replaceState` 从地址栏抹掉。若重新复制旧地址导致 401，请从最新启动窗口复制带 `?token=` 的完整链接。
+
+---
+
+## 6. 常用开发/自测命令
+
+```powershell
+$env:Path = "$env:LOCALAPPDATA\nodejs;" + $env:Path
+Set-Location -LiteralPath "G:\Agent Work\软件开发\asr harness"
+
+pnpm run typecheck     # tsc --noEmit（服务端 + 子进程 + 前端）
+pnpm run build         # esbuild 打包 dist/（原子替换，避免 Windows 文件锁半写）
+pnpm run test          # vitest 单元测试（25 个用例）
+pnpm run e2e:mock      # 真实子进程端到端：mock LLM SSE -> 工具调用 -> 多轮 -> 中途打断 + token/Origin 鉴权
+pnpm run prefetch -- --mirror --sense   # 命令行预下载模型（可加 --en 下载英文模型）
+pnpm run smoke:asr     # 真实 fork dist/asr/local-child.mjs，合成中文语音并做离线识别冒烟
+pnpm start             # 启动服务并自动打开浏览器
+```
+
+也可直接调用 `node dist/index.js --no-open` 不自动开浏览器；`PORT=17931` 环境变量可改端口。
+
+## 7. 3 分钟真人验收清单（需物理麦克风/耳机与账号）
+
+1. **连通 LLM 与 TTS（约 40 秒）**
+   - 启动后打开带 `?token=` 的地址 → 设置 → 填入 DeepSeek/OpenAI 兼容 Key → 点「测试 LLM 连接」看到“连接正常”→ 保存。
+   - 点「测试 TTS」或点「设置→测试」，听到晓晓念“你好，我是你的语音助手…”即 TTS 正常（首次浏览器可能要求先点一次页面解锁音频播放）。
+2. **本地 ASR 收音与工具执行（约 60 秒）**
+   - 戴耳机（或扬声器音量调小），点「🎙 开始说话」，说：“现在几点了？”停顿 2 秒。
+   - 预期：字幕先出流式中间结果，随后 `asr_final` 出带标点文本，界面出现 `get_time` 工具卡片（✓ 完成），语音播报时间。
+   - 再说：“在工作区里新建一个 hello.txt，内容写 hello”（工作区默认父目录 `G:\Agent Work\软件开发`），看 `write_file` 卡片结果。测完可手动删除该测试文件。
+3. **打断与危险确认（约 60 秒）**
+   - 让它讲一个长故事，在它正在朗读时点「打断」或按 `Esc`：预期声音立刻停、未播句不再念。
+   - 确保开着 AEC 且未戴耳机时，小声外放不会被误打断；若 AEC 提示未生效，会出现提示条，改用手动 `Esc`。
+   - 语音说：“删除某某测试文件”——预期弹出确认卡片显示完整命令；点「拒绝」或按 `Esc`，文件不会被删，界面工具卡显示“已拒绝/取消”。
+
+## 8. 排障速查
+
+- **麦克风按钮点了没反应/提示不支持**：检查是否用 `http://127.0.0.1` 打开（不是局域网 IP 或其他域名），以及 Windows 隐私设置里允许桌面应用/浏览器访问麦克风。
+- **页面提示 401 / 访问令牌无效**：关闭旧标签页，复制当前命令行窗口最新打印的带 `?token=` 完整 URL。
+- **本地 ASR 首次点麦克风一直“模型加载中”**：首次需下载模型（中文+VAD 约 160MB，SenseVoice 约 228MB），设置面板可查看模型缓存状态或手动点「准备/下载本地模型」。下载慢时在「模型源」填 `https://hf-mirror.com` 保存。也可提前跑 `pnpm run prefetch -- --mirror --sense`。
+- **Edge TTS 报错/无声音**：Edge TTS 依赖微软在线接口，偶发限流时设置里重试或临时切换 `openai` TTS；浏览器自动播放限制时先点一下页面再试。
+- **Node 版本不对（报错缺少特性或引擎警告）**：确认 `where node` 第一个结果是 `%LOCALAPPDATA%\nodejs\node.exe`（v24）或 `C:\Program Files\nodejs\node.exe`，而不是某些 Agent 工具内置的旧 Node 目录。

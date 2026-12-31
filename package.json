@@ -1,0 +1,35 @@
+{
+  "name": "asr-harness",
+  "version": "0.1.0",
+  "description": "Voice agent combining local/cloud ASR, a custom OpenAI-compatible tool-calling Agent Loop, and TTS read-aloud",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "dev": "pnpm build && node dist/index.js",
+    "start": "node dist/index.js",
+    "prefetch": "node scripts/prefetch-models.mjs",
+    "e2e:mock": "node scripts/e2e-mock.mjs",
+    "smoke:asr": "node scripts/smoke-local-asr.mjs",
+    "check:dom": "node scripts/check-dom-ids.mjs"
+  },
+  "dependencies": {
+    "msedge-tts": "2.1.1",
+    "sherpa-onnx": "2.0.4",
+    "ws": "^8.18.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.5.13",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.9"
+  }
+}
