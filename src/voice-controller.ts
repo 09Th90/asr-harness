@@ -56,6 +56,9 @@ export class VoiceController {
   private endpointTimer: NodeJS.Timeout | null = null
   private finalizing = false
   private feedChain: Promise<unknown> = Promise.resolve()
+  private lastFeedErrorAt = 0
+  private lastFeedErrorText = ''
+  private crashRecoveryTimer: NodeJS.Timeout | null = null
 
   private turnChain: Promise<void> = Promise.resolve()
   private activeTurn: ActiveTurnInfo | null = null
@@ -175,8 +178,27 @@ export class VoiceController {
         if (myGen !== this.sessionGen) return
         this.localSession = null
         this.sessionInitPromise = null
-        this.hooks.broadcast({ type: 'asr_error', message: redactSecrets(`本地 ASR 子进程异常退出：${msg}（可在设置中重新开启麦克风）`, this.knownSecrets()) })
+        const restarting = this.listening && this.config.get().asr.backend === 'local'
+        this.hooks.broadcast({
+          type: 'asr_error',
+          message: redactSecrets(
+            `本地 ASR 子进程异常退出：${msg}${restarting ? '（正在自动重启，麦克风保持开启）' : '（可在设置中重新开启麦克风）'}`,
+            this.knownSecrets(),
+          ),
+        })
         this.broadcastState()
+        if (restarting) {
+          // Long monologues keep streaming through a fatal WASM trap: rebuild the child + session
+          // so the rest of the speech is still recognised instead of being dropped silently.
+          if (this.crashRecoveryTimer) clearTimeout(this.crashRecoveryTimer)
+          this.crashRecoveryTimer = setTimeout(() => {
+            this.crashRecoveryTimer = null
+            if (this.listening && !this.localSession && !this.sessionInitPromise) {
+              void this.ensureLocalSessionForListening()
+            }
+          }, 600)
+          this.crashRecoveryTimer.unref?.()
+        }
       },
     }).then(session => {
       if (myGen !== this.sessionGen || !this.listening) {
@@ -209,7 +231,13 @@ export class VoiceController {
 
   private enqueueLocalFeed(session: LocalStreamingSession, pcm: Float32Array): void {
     this.feedChain = this.feedChain.then(() => session.feed(pcm)).catch(err => {
-      this.hooks.broadcast({ type: 'asr_error', message: redactSecrets(`ASR 音频处理失败：${errorMessageOf(err)}`, this.knownSecrets()) })
+      const message = redactSecrets(`ASR 音频处理失败：${errorMessageOf(err)}`, this.knownSecrets())
+      // One broken child rejects every following 100ms chunk; surface the error once per burst.
+      const now = Date.now()
+      if (message === this.lastFeedErrorText && now - this.lastFeedErrorAt < 4000) return
+      this.lastFeedErrorAt = now
+      this.lastFeedErrorText = message
+      this.hooks.broadcast({ type: 'asr_error', message })
     })
   }
 
@@ -293,6 +321,10 @@ export class VoiceController {
     this.listening = false
     this.ownerSymbol = null
     this.stopEndpointTimer()
+    if (this.crashRecoveryTimer) {
+      clearTimeout(this.crashRecoveryTimer)
+      this.crashRecoveryTimer = null
+    }
     const hasContent = Boolean(this.utteranceText.trim()) || (this.hasSpeech && this.utteranceSamples > 4000)
     if (hasContent) {
       await this.finalizeUtterance('mic_stop')

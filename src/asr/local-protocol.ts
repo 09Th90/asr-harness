@@ -43,3 +43,14 @@ export interface LocalFinalResult {
   refinedBySenseVoice: boolean
   durationMs: number
 }
+
+/**
+ * Errors that mean the sherpa-onnx WASM heap is no longer trustworthy (every later call traps).
+ * Emscripten may also throw a bare heap pointer (numeric string) via embind.
+ */
+export function isFatalWasmError(message: string): boolean {
+  return (
+    /memory access out of bounds|out of bounds|unreachable|null function|table index|Aborted|out of memory|RuntimeError/i.test(message) ||
+    /^\d+$/.test(message.trim())
+  )
+}

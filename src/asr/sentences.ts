@@ -52,6 +52,10 @@ const KO_ATTACH_FOLLOWERS = new Set([
   '어요', '아요', '여요', '해요', '했어요', '했습니다', '합니다', '합시다', '봅시다', '주세요', '드세요',
   '할게요', '할까요', '볼게요', '거예요', '건가요', '걸요', '텐데', '테니까', '잖아', '잖아요',
   '더라고요', '더라구요', '거든요', '거든', '면서', '거나', '도록', '게요', '겠어요', '겠습니다', '겠죠',
+  // connective / conjugated endings SenseVoice often detaches ("먹 어야", "좋 았다", "될 거야")
+  '어야', '아야', '여야', '어서', '아서', '여서', '으면', '으니', '으며', '으러', '으려', '어도', '아도',
+  '었', '았', '겠', '을게', '을게요', '을까', 'ㄹ까', '을래', 'ㄹ래', '구', '하구', 'ㄴ데', '은데',
+  '었다', '았다', '였다', '했다', '갔다', '왔다', '봤다', '줬다', '냈다', '됐다', '었다는', '았다는',
   // 하다 verb forms (often split off from the preceding noun / stem, e.g. "안녕 하 세요")
   '하', '해', '했', '하세요', '합니다', '해서', '하면', '하니까', '했습니다', '하게', '하지', '하며',
   '하겠어요', '하겠습니다', '해라', '해봐', '했다',
@@ -401,6 +405,32 @@ export function splitAsrSentences(input: string, language: AsrLanguage, options:
     const sentence = raw.trim()
     if (!sentence) continue
     out.push(...splitLongSentence(sentence, lang, maxLength, minLength))
+  }
+  return foldShortTrailingFragments(out, lang, maxLength, minLength)
+}
+
+/**
+ * SenseVoice can append a tiny trailing fragment sentence ("I.", "La.", "네.") — either from
+ * trailing silence or from a cut-off final syllable. Fold any line shorter than minLength into
+ * the previous line when the merged line stays within the hard bound.
+ */
+function foldShortTrailingFragments(
+  lines: string[],
+  lang: AsrLanguage,
+  maxLength: number,
+  minLength: number,
+): string[] {
+  const out: string[] = []
+  for (const line of lines) {
+    if (!line) continue
+    if (out.length > 0 && line.length < minLength) {
+      const merged = joinLinePieces(out[out.length - 1], line, lang)
+      if (merged.length <= Math.round(maxLength * 1.3)) {
+        out[out.length - 1] = merged
+        continue
+      }
+    }
+    out.push(line)
   }
   return out
 }

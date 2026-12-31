@@ -13,7 +13,7 @@ import sherpa_onnx from 'sherpa-onnx'
 import { concatFloat32 } from './wav.js'
 import { splitPcmAtPauses } from './chunks.js'
 import { normalizeAsrText, type AsrLanguage } from './sentences.js'
-import type { LocalChildInitConfig, LocalChildOutbound, LocalChildRequest } from './local-protocol.js'
+import { isFatalWasmError, type LocalChildInitConfig, type LocalChildOutbound, type LocalChildRequest } from './local-protocol.js'
 
 interface OnlineStream {
   acceptWaveform(sampleRate: number, samples: Float32Array): void
@@ -61,6 +61,7 @@ interface SegmentSession {
   lastSpeaking: boolean
   lastSilenceMs: number
   lastVoiceSample: number
+  firstVoiceSample: number
   lastPartialAt: number
   hadSpeech: boolean
   finalized: boolean
@@ -207,6 +208,8 @@ function feedVad(samples: Float32Array, s: SegmentSession): boolean {
     vad.acceptWaveform(slice)
     if (vad.isDetected()) {
       speakingNow = true
+      const windowStart = s.samples - combined.length + w * VAD_WINDOW
+      if (s.firstVoiceSample < 0) s.firstVoiceSample = Math.max(0, windowStart)
       s.lastVoiceSample = s.samples - combined.length + (w + 1) * VAD_WINDOW
       s.hadSpeech = true
     }
@@ -327,6 +330,7 @@ async function handleRequest(msg: LocalChildRequest): Promise<void> {
             lastSpeaking: false,
             lastSilenceMs: 0,
             lastVoiceSample: -1,
+            firstVoiceSample: -1,
             lastPartialAt: 0,
             hadSpeech: false,
             finalized: false,
@@ -362,7 +366,20 @@ async function handleRequest(msg: LocalChildRequest): Promise<void> {
         }
         s.finalized = true
         const durationMs = Math.round((s.samples / SAMPLE_RATE) * 1000)
-        const pcm = concatFloat32(s.chunks).slice(0, MAX_STREAM_SAMPLES)
+        const fullPcm = concatFloat32(s.chunks).slice(0, MAX_STREAM_SAMPLES)
+        // Trim leading/trailing silence using the VAD speech bounds before offline decoding:
+        // silence padding makes SenseVoice hallucinate tiny trailing fragments (e.g. "I.") and
+        // adds extra chunk decode time for nothing.
+        let pcm = fullPcm
+        if (s.firstVoiceSample >= 0 && s.lastVoiceSample > s.firstVoiceSample) {
+          const leadPad = Math.round(0.2 * SAMPLE_RATE)
+          const tailPad = Math.round(0.3 * SAMPLE_RATE)
+          const from = Math.max(0, s.firstVoiceSample - leadPad)
+          const to = Math.min(fullPcm.length, s.lastVoiceSample + tailPad)
+          if (to - from >= Math.round(0.4 * SAMPLE_RATE) && from < to && to <= fullPcm.length) {
+            pcm = fullPcm.slice(from, to)
+          }
+        }
         const stream = s.stream
         const hadSpeech = s.hadSpeech
         let text = s.lastText
@@ -414,12 +431,13 @@ async function handleRequest(msg: LocalChildRequest): Promise<void> {
       }
     }
   } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err)
     send({
       kind: 'reply',
       id: msg.id,
       ok: false,
-      errorCode: 'asr_child_error',
-      errorMessage: err instanceof Error ? err.message : String(err),
+      errorCode: isFatalWasmError(errorMessage) ? 'asr_child_fatal' : 'asr_child_error',
+      errorMessage,
     })
   }
 }

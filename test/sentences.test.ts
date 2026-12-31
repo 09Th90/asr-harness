@@ -39,6 +39,7 @@ describe('ASR language tags and text normalisation', () => {
     expect(normalizeAsrText('안녕 하 세요 이것 은 한국어 음성 인식 테스트 입니다.', 'ko')).toBe(
       '안녕하세요 이것은 한국어 음성 인식 테스트입니다.',
     )
+    expect(normalizeAsrText('단백질은 챙겨 먹 어야 되고 좋 았다', 'ko')).toBe('단백질은 챙겨 먹어야 되고 좋았다')
   })
 })
 
@@ -95,6 +96,16 @@ describe('context-aware sentence segmentation (zh / en / ja / ko)', () => {
     for (const s of segs) expect(s.length).toBeLessThanOrEqual(Math.round(90 * 1.3))
     expect(segs.join(' ')).toBe(text)
     for (const s of segs) expect(s).not.toMatch(/^\s|\s$/)
+  })
+
+  it('folds tiny trailing SenseVoice fragments ("I.", "La.") into the previous caption line', () => {
+    expect(splitAsrSentences('I could just watch this, bro. I.', 'en')).toEqual(['I could just watch this, bro. I.'])
+    expect(splitAsrSentences('we go back to the slower section. La.', 'en')).toEqual([
+      'we go back to the slower section. La.',
+    ])
+    expect(splitAsrSentences('we go back to the slower section. 너.', 'ko')).toEqual([
+      'we go back to the slower section. 너.',
+    ])
   })
 
   it('joins consecutive utterances naturally per language', () => {

@@ -86,7 +86,10 @@ export class LocalAsrClient {
       stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     })
     this.child = child
-    child.stderr?.on('data', () => { /* suppress native stderr flood; init errors surface via replies */ })
+    child.stderr?.on('data', (chunk) => {
+      // Native stderr is suppressed by default (WASM init floods it); set ASR_DEBUG_CHILD_STDERR=1 to see it.
+      if (process.env.ASR_DEBUG_CHILD_STDERR) process.stderr.write(`[asr-child] ${String(chunk)}`)
+    })
     child.on('message', (msg: LocalChildOutbound) => this.handleMessage(msg))
     child.on('exit', (code) => {
       if (this.child !== child) return
@@ -166,9 +169,31 @@ export class LocalAsrClient {
       if (!p) return
       this.pending.delete(msg.id)
       clearTimeout(p.timer)
-      if (msg.ok) p.resolve(msg.data)
-      else p.reject(new AppError(msg.errorCode, msg.errorMessage))
+      if (msg.ok) {
+        p.resolve(msg.data)
+        return
+      }
+      const err = new AppError(msg.errorCode, msg.errorMessage)
+      // Fatal WASM trap: the child's sherpa-onnx heap is poisoned for every later call.
+      // Reject this call, kill the child and let the owner rebuild a fresh process.
+      if (msg.errorCode === 'asr_child_fatal') {
+        p.reject(err)
+        this.restartAfterFatal(msg.errorMessage)
+        return
+      }
+      p.reject(err)
     }
+  }
+
+  private restartAfterFatal(reason: string): void {
+    const child = this.child
+    if (!child) return
+    this.child = null
+    this.currentConfig = null
+    const err = new AppError('asr_child_restarting', `Local ASR child hit a fatal WASM error: ${reason}`)
+    this.rejectAll(err)
+    try { child.kill() } catch { /* ignore */ }
+    if (!this.closed) this.onCrash?.(err.message)
   }
 
   private rejectAll(err: Error): void {

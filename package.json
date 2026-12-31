@@ -17,6 +17,7 @@
     "prefetch": "node scripts/prefetch-models.mjs",
     "e2e:mock": "node scripts/e2e-mock.mjs",
     "smoke:asr": "node scripts/smoke-local-asr.mjs",
+    "eval:video": "node scripts/eval-video-asr.mjs",
     "check:dom": "node scripts/check-dom-ids.mjs"
   },
   "dependencies": {

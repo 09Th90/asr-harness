@@ -5,6 +5,7 @@ import { transcribeMimoAsr, mimoEndpoint, mimoRequestBody, extractMimoTranscript
 import { applyReplacements, compileReplacementPattern } from '../src/asr/replacements.js'
 import { parseReplacementText } from '../src/config.js'
 import { cleanChildEnv } from '../src/asr/local-client.js'
+import { isFatalWasmError } from '../src/asr/local-protocol.js'
 import { redirectHostAllowed, validateModelHost } from '../src/asr/model-download.js'
 import { encodeWavPcm16 } from '../src/asr/wav.js'
 
@@ -114,6 +115,15 @@ describe('ASR replacement dictionary & child env hygiene', () => {
       delete process.env.LEAK_TEST_API_KEY
       delete process.env.LEAK_TEST_TOKEN
     }
+  })
+
+  it('classifies fatal WASM traps separately from ordinary ASR errors', () => {
+    expect(isFatalWasmError('memory access out of bounds')).toBe(true)
+    expect(isFatalWasmError('RuntimeError: unreachable')).toBe(true)
+    expect(isFatalWasmError('Aborted(OOM)')).toBe(true)
+    expect(isFatalWasmError('102543672')).toBe(true)
+    expect(isFatalWasmError('SenseVoice decode failed')).toBe(false)
+    expect(isFatalWasmError('ASR not initialized')).toBe(false)
   })
 
   it('model download redirect/host whitelist rejects untrusted domains and non-https', () => {
