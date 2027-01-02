@@ -26,6 +26,8 @@ await Promise.all([
   build({ ...nodeCommon, entryPoints: [join(root, 'src', 'asr', 'local-child.ts')], outfile: join(tempDir, 'asr', 'local-child.mjs'), external: ['sherpa-onnx'] }),
   build({ ...nodeCommon, entryPoints: [join(root, 'src', 'asr', 'sense-worker.ts')], outfile: join(tempDir, 'asr', 'sense-worker.mjs'), external: ['sherpa-onnx'] }),
   build({ ...nodeCommon, entryPoints: [join(root, 'src', 'asr', 'model-download.ts')], outfile: join(tempDir, 'scripts', 'model-download.mjs') }),
+  build({ ...nodeCommon, entryPoints: [join(root, 'src', 'asr', 'sentences.ts')], outfile: join(tempDir, 'asr', 'sentences.mjs') }),
+  build({ ...nodeCommon, entryPoints: [join(root, 'src', 'asr', 'chunks.ts')], outfile: join(tempDir, 'asr', 'chunks.mjs') }),
   build({
     bundle: true,
     platform: 'browser',
@@ -53,4 +55,4 @@ try {
 }
 await rename(tempDir, dist)
 await rm(backup, { recursive: true, force: true })
-console.log('Built dist/index.js, dist/asr/{local-child,sense-worker}.mjs, dist/client/*')
+console.log('Built dist/index.js, dist/asr/{local-child,sense-worker,sentences,chunks}.mjs, dist/client/*')

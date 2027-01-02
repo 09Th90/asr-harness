@@ -40,6 +40,14 @@ describe('ASR language tags and text normalisation', () => {
       '안녕하세요 이것은 한국어 음성 인식 테스트입니다.',
     )
     expect(normalizeAsrText('단백질은 챙겨 먹 어야 되고 좋 았다', 'ko')).toBe('단백질은 챙겨 먹어야 되고 좋았다')
+    // Bare punctuation (SenseVoice breath / laughter noise) carries no speech content.
+    expect(normalizeAsrText('!', 'ko')).toBe('')
+    expect(normalizeAsrText(' . ', 'ko')).toBe('')
+    // Chunk-stitching duplicate endings are dropped instead of being attached twice.
+    expect(normalizeAsrText('방식으로 으로 그 실에', 'ko')).toBe('방식으로 그 실에')
+    expect(normalizeAsrText('하지 않고 고 먼저', 'ko')).toBe('하지 않고 먼저')
+    // Mixed-language audio: Chinese clips inside a Korean transcript lose stitching spaces.
+    expect(normalizeAsrText('我们知道 。 即 可 研究', 'ko')).toBe('我们知道。即可研究')
   })
 })
 
@@ -106,6 +114,18 @@ describe('context-aware sentence segmentation (zh / en / ja / ko)', () => {
     expect(splitAsrSentences('we go back to the slower section. 너.', 'ko')).toEqual([
       'we go back to the slower section. 너.',
     ])
+  })
+
+  it('drops punctuation-only utterances and splits mixed Chinese clauses inside a ko transcript without stray spaces', () => {
+    expect(splitAsrSentences('!', 'ko')).toEqual([])
+    const zh = '在接下来的版本中，我们仍然将保持每次版本更新都推出新地图的节奏，带大家一步步揭开新地区的全貌，体会当地的风土人情和自然风貌。'
+    const segs = splitAsrSentences(zh, 'ko')
+    expect(segs.length).toBeGreaterThanOrEqual(2)
+    expect(segs.join('')).toBe(zh)
+    for (const s of segs) {
+      expect(s.startsWith('，')).toBe(false)
+      expect(s.length).toBeLessThanOrEqual(Math.round(44 * 1.3))
+    }
   })
 
   it('joins consecutive utterances naturally per language', () => {

@@ -169,7 +169,7 @@ Set-Location -LiteralPath "G:\Agent Work\软件开发\asr harness"
 
 pnpm run typecheck     # tsc --noEmit（服务端 + 子进程 + 前端）
 pnpm run build         # esbuild 打包 dist/（原子替换，避免 Windows 文件锁半写）
-pnpm run test          # vitest 单元测试（39 个用例，含多语言上下文断句与音频分块）
+pnpm run test          # vitest 单元测试（41 个用例，含多语言上下文断句与音频分块）
 pnpm run e2e:mock      # 真实子进程端到端：mock LLM SSE -> 工具调用 -> 多轮 -> 中途打断 + token/Origin 鉴权
 pnpm run prefetch -- --mirror --sense   # 命令行预下载模型（可加 --en 下载英文模型；日语/韩语复用 SenseVoice，无需额外模型）
 pnpm run smoke:asr -- --lang zh         # 真实 fork dist/asr/local-child.mjs，合成中文语音并做流式+定稿冒烟
@@ -177,8 +177,15 @@ pnpm run smoke:asr -- --lang ja         # 日语 SenseVoice-only：验证增量 
 pnpm run smoke:asr -- --lang ko         # 韩语 SenseVoice-only 冒烟
 pnpm run eval:video -- --video "D:\原片\xxx.mp4" --lang en --start 80 --duration 40 --srt "D:\原片\xxx_en.srt"
                                        # 真实视频端到端评测：ffmpeg 抽 16k 单声道 → 真服务 WebSocket 假麦克风 1x 实时推流 → 对比参考 SRT 出 CER/WER 与超长行统计
+pnpm run transcribe:video -- --video "D:\原片\xxx.mp4" --lang ko --workers 6
+                                       # 整片离线本地转录（ffmpeg → Silero VAD 话段 → N 个 SenseVoice worker 并行，纯 CPU/WASM 不调云端）
+                                       # 输出 out/transcribe/<视频简称>/{meta.json,utterances.jsonl}；支持 --resume / --limit-seconds / --out-dir
+pnpm run report:segmentation -- --out-dir "out/transcribe/<视频简称>"
+                                       # 用当前 dist/asr/sentences.mjs 从 rawText 重算上下文断句，生成 transcript.srt / transcript.txt / segmentation-report.md
 pnpm start             # 启动服务并自动打开浏览器
 ```
+
+`transcribe:video` + `report:segmentation` 实测（`D:\原片` 2 小时 13 分韩语直播 reaction，混合了中文官方节目片段）：VAD 455 个话段 / 语音 6966.9s（覆盖 87.3%），6 个 worker 解码 450.1s（约 15.5x 实时），0 个失败 chunk；断句后 1584 条字幕行，全部 ≤ 硬上限 57 字符，0 行首标点、0 词中切分。`normalizeAsrText` 会丢弃纯标点噪声话段（"!"、"."）、去掉韩语分块拼接产生的重复词尾（`방식으로 으로 → 방식으로`）并清理混合中文片段里多余的空格。
 
 `eval:video` 会用临时 `ASR_HARNESS_DATA_DIR`（`backend=local`、`autoSubmit=false`、`TTS_ENABLED=0`）起真实 `dist/index.js`，按 100ms/帧实时喂 PCM，结束后补 2.6s 静音触发 `silence` 端点，打印 partial 统计、每段定稿的行数/最长行/是否超硬上限（中 36 / 日 34 / 韩 57 / 英 117）、`max_length` 分段情况与 CER/WER。实测（`D:\原片` 真实视频，40s 片段）：英语 4 条 CER 9.2%~18.5% / WER 11.0%~21.6%，韩语 1 条 CER 16.2%~17.3%；70s 连续英语验证 55s `max_length` 定稿后第二段正常接续，无超长行（全部 ≤ 硬上限，软上限偶有 1~2 字符重叠合并）。
 

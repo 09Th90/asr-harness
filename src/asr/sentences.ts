@@ -69,9 +69,16 @@ function normalizeKoreanSpacing(text: string): string {
     if (!tok) continue
     const match = /^([가-힣]+)([.,!?。！？]*)$/.exec(tok)
     const prev = out[out.length - 1]
-    if (match && prev && /[가-힣]$/.test(prev) && KO_ATTACH_FOLLOWERS.has(match[1])) {
-      out[out.length - 1] = prev + match[1] + match[2]
-      continue
+    if (match && prev && /[가-힣]$/.test(prev)) {
+      // Chunk stitching repeats an ending ("방식으로 으로", "않고 고"): drop the duplicate.
+      if (prev.endsWith(match[1])) {
+        out[out.length - 1] = prev + match[2]
+        continue
+      }
+      if (KO_ATTACH_FOLLOWERS.has(match[1])) {
+        out[out.length - 1] = prev + match[1] + match[2]
+        continue
+      }
     }
     out.push(tok)
   }
@@ -102,17 +109,28 @@ export function normalizeAsrText(input: string, language: AsrLanguage): string {
   if (language === 'zh' || language === 'ja') {
     const cjkGap = new RegExp(`([${CJK_CHAR}])[ ]+(?=[${CJK_CHAR}])`, 'gu')
     for (let i = 0; i < 4; i++) text = text.replace(cjkGap, '$1')
+  } else {
+    // Mixed-language audio (e.g. Korean commentary + Chinese programme clips): drop spaces
+    // between Han characters even when the primary language is ko / en.
+    const hanGap = /(\p{Script=Han})[ ]+(?=\p{Script=Han})/gu
+    for (let i = 0; i < 4; i++) text = text.replace(hanGap, '$1')
   }
 
   // No space before closing punctuation or after opening brackets.
   text = text.replace(/\s+([。、，．,.!！?？;；:：)）」』】》〉”’])/g, '$1')
   text = text.replace(/([（(「『【《〈“‘])\s+/g, '$1')
+  // Chinese / Japanese punctuation does not need a following space before CJK text
+  // (chunk stitching joins with a space in space-delimited languages).
+  text = text.replace(/([。、，！？；：])[ ]+(?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])/gu, '$1')
   if (language === 'ko') text = normalizeKoreanSpacing(text)
   // Collapse duplicated list / sentence punctuation.
   text = text.replace(/、{2,}/g, '、').replace(/，{2,}/g, '，').replace(/。{2,}/g, '。')
   text = text.replace(/ {2,}/g, ' ')
   text = text.replace(/ *\n+ */g, '\n')
-  return text.trim()
+  text = text.trim()
+  // SenseVoice sometimes emits a bare "!" / "." for breath or laughter: not speech content.
+  if (!/[\p{L}\p{N}]/u.test(text)) return ''
+  return text
 }
 
 const DEFAULT_MAX_LENGTH: Record<AsrLanguage, number> = { zh: 28, ja: 26, ko: 44, en: 90 }
@@ -218,7 +236,12 @@ function hardSplitSentences(text: string): string[] {
 function joinLinePieces(left: string, right: string, lang: AsrLanguage): string {
   if (!left) return right
   if (!right) return left
-  if (lang === 'en' || lang === 'ko') return `${left} ${right}`
+  if (lang === 'en' || lang === 'ko') {
+    // Mixed-language transcripts: Chinese / Japanese clauses inside a ko/en transcript are
+    // joined without an ASCII space after CJK punctuation.
+    if (/[。、，！？；：]$/.test(left)) return left + right
+    return `${left} ${right}`
+  }
   return left + right
 }
 
