@@ -12,6 +12,8 @@
       <span class="logo">🎙️</span>
       <span class="title">语音 Agent</span>
       <span class="status-pill" id="statusPill"><span class="dot" id="statusDot"></span><span id="statusText">未连接</span></span>
+      <span class="status-pill" id="asrStatusPill"><span class="dot"></span><span id="asrStatusText">ASR 未收音</span></span>
+      <span class="status-pill" id="ttsStatusPill"><span class="dot"></span><span id="ttsStatusText">TTS 空闲</span></span>
       <span class="model-badge" id="asrBadge">本地 ASR</span>
     </div>
     <div class="top-actions">
@@ -29,7 +31,7 @@
     <div class="empty-hint" id="emptyHint">
       <h2>用语音指挥你的 Agent</h2>
       <p>直接说「帮我看看工作区里有哪些文件」「查一下现在的系统时间」「在当前目录新建一个 hello.txt」。</p>
-      <p class="hint-sub">支持工具自动执行与语音朗读 · 高危命令需你确认 · 可随时开口或按 Esc 打断</p>
+      <p class="hint-sub">ASR 与 TTS 独立运行、互不干涉 · 支持工具自动执行 · 高危命令需你确认</p>
     </div>
   </main>
 
@@ -41,7 +43,8 @@
         <option value="hold">按住说话</option>
         <option value="once">单轮问答</option>
       </select>
-      <button class="btn danger-outline" id="interruptBtn" title="快捷键 Esc">打断 Esc</button>
+      <button class="btn danger-outline" id="interruptBtn" title="停止当前回复（不影响收音），快捷键 Esc">打断 Esc</button>
+      <button class="btn ghost" id="stopTtsBtn" title="只停止语音朗读，不影响收音与任务">🔇 停止朗读</button>
       <span class="workspace-tip" id="workspaceTip"></span>
     </div>
     <div class="input-row">
@@ -203,7 +206,6 @@
         <label>工作区根目录（工具允许访问的目录）<input id="cfg-workspaceRoot" type="text" /></label>
         <label class="check"><input id="cfg-autoSubmit" type="checkbox" /> 识别定稿后自动发送给 Agent（关闭则写入下方输入框作为草稿）</label>
         <label>自动发送合并窗口 (毫秒，期间再次开口会合并到同一句)<input id="cfg-autoSubmitDelayMs" type="number" min="0" max="10000" step="100" /></label>
-        <label class="check"><input id="cfg-bargeIn" type="checkbox" /> 开启播放中自动开口打断（需浏览器原生回声消除 AEC）</label>
         <label class="check"><input id="cfg-confirmDangerous" type="checkbox" /> 危险命令执行前弹出确认</label>
         <label>命令超时 (秒)<input id="cfg-commandTimeoutSec" type="number" min="1" max="120" /></label>
       </details>

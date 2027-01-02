@@ -1,4 +1,4 @@
-import { MicCapture, PcmRingBuffer } from './capture.js'
+import { MicCapture } from './capture.js'
 import { AudioPlayer } from './player.js'
 
 type JsonMap = Record<string, unknown>
@@ -19,18 +19,17 @@ const state = {
   mode: 'toggle',
   agentBusy: false,
   ttsPlaying: false,
+  ttsBusy: false,
+  asrTranscribing: false,
   aecActive: true,
   backend: 'local',
-  bargeIn: true,
   autoSubmit: true,
   voiceRate: 1,
   settingsView: null as null | { settings: JsonMap; secrets: Record<string, { configured: boolean; mask: string }> },
   effectiveWorkspaceRoot: '',
-  loudStreak: 0,
 }
 
 const player = new AudioPlayer()
-const ring = new PcmRingBuffer(16000 * 2)
 let ws: WebSocket | null = null
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 let reconnectTimerPending = false
@@ -51,29 +50,8 @@ const capture = new MicCapture({
 })
 
 function handleMicPcm(chunk: Float32Array): void {
-  ring.push(chunk)
+  // ASR streams independently of TTS playback: audio is always forwarded while listening.
   if (!state.wsOpen || !state.listening) return
-
-  if (player.isPlaying()) {
-    // While assistant audio plays through speakers, only allow barge-in with strong speech energy + AEC.
-    if (!state.bargeIn) return
-    if (!state.aecActive) return
-    let sum = 0
-    for (let i = 0; i < chunk.length; i++) sum += chunk[i] * chunk[i]
-    const rms = Math.sqrt(sum / Math.max(1, chunk.length))
-    if (rms > 0.035) state.loudStreak += 1
-    else state.loudStreak = 0
-    if (state.loudStreak < 2) return
-    state.loudStreak = 0
-    player.cancel()
-    state.ttsPlaying = false
-    const preRoll = ring.lastBase64(0.35)
-    sendJson({ type: 'barge_in', preRollBase64: preRoll })
-    appendNotice('已打断朗读，正在听你说…')
-    refreshStatusUI()
-  }
-
-  // Only stream audio to server when mic session is active.
   const buf = chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength)
   try {
     ws?.send(buf)
@@ -151,28 +129,57 @@ async function api(path: string, method = 'GET', body?: JsonMap): Promise<JsonMa
 }
 
 function refreshStatusUI(): void {
+  // Top status pill: connection / agent only.
   const pill = qs('statusPill')
   const text = qs('statusText')
   pill.classList.remove('listening', 'busy', 'speaking')
-  const micBtn = qs<HTMLButtonElement>('micBtn')
-  micBtn.classList.toggle('listening', state.listening)
-  if (state.listening) {
-    pill.classList.add('listening')
-    text.textContent = '正在聆听'
-    micBtn.textContent = state.mode === 'hold' ? '🔴 松开结束' : '■ 停止收音'
-  } else if (state.ttsPlaying || player.isPlaying()) {
-    pill.classList.add('speaking')
-    text.textContent = '正在朗读'
-    micBtn.textContent = '🎙 开始说话'
+  if (!state.wsOpen) {
+    text.textContent = '连接断开'
   } else if (state.agentBusy) {
     pill.classList.add('busy')
     text.textContent = '思考 / 执行中'
-    micBtn.textContent = '🎙 打断并说话'
   } else {
-    text.textContent = state.wsOpen ? '空闲' : '连接断开'
-    micBtn.textContent = '🎙 开始说话'
+    text.textContent = '空闲'
   }
-  if (!state.listening) micBtn.textContent = micBtn.textContent.replace('🔴 松开结束', '🎙 按住说话')
+
+  // ASR pill: independent microphone state.
+  const asrPill = qs('asrStatusPill')
+  const asrText = qs('asrStatusText')
+  asrPill.classList.remove('listening', 'busy', 'speaking')
+  if (state.asrTranscribing) {
+    asrPill.classList.add('busy')
+    asrText.textContent = 'ASR 识别中…'
+  } else if (state.listening) {
+    asrPill.classList.add('listening')
+    asrText.textContent = state.mode === 'hold' ? 'ASR 按住收音中' : 'ASR 聆听中'
+  } else {
+    asrText.textContent = 'ASR 未收音'
+  }
+
+  // Mic button depends only on ASR state/mode, never on TTS or agent state.
+  const micBtn = qs<HTMLButtonElement>('micBtn')
+  micBtn.classList.toggle('listening', state.listening)
+  if (state.mode === 'hold') {
+    micBtn.textContent = state.listening ? '🔴 松开结束' : '🎙 按住说话'
+  } else {
+    micBtn.textContent = state.listening ? '■ 停止收音' : '🎙 开始说话'
+  }
+
+  // TTS pill: independent speech state.
+  const ttsPill = qs('ttsStatusPill')
+  const ttsText = qs('ttsStatusText')
+  ttsPill.classList.remove('listening', 'busy', 'speaking')
+  const speaking = state.ttsPlaying || player.isPlaying()
+  if (speaking) {
+    ttsPill.classList.add('speaking')
+    ttsText.textContent = 'TTS 朗读中'
+  } else if (state.ttsBusy) {
+    ttsPill.classList.add('busy')
+    ttsText.textContent = 'TTS 合成中'
+  } else {
+    ttsText.textContent = 'TTS 空闲'
+  }
+
   qs('asrBadge').textContent =
     state.backend === 'local' ? '本地 ASR' :
     state.backend === 'openai' ? 'OpenAI ASR' :
@@ -212,10 +219,6 @@ function setSubtitleSegments(segments: unknown, fallbackText: unknown): void {
     span.title = line
     el.appendChild(span)
   })
-}
-
-function appendNotice(text: string): void {
-  setSubtitle(text)
 }
 
 function clearEmptyHint(): void {
@@ -291,6 +294,7 @@ function handleServerEvent(msg: JsonMap): void {
     case 'state':
       state.listening = Boolean(msg.listening)
       state.agentBusy = Boolean(msg.agentBusy)
+      state.ttsBusy = Boolean(msg.ttsBusy)
       if (!state.listening) capture.stop()
       refreshStatusUI()
       break
@@ -302,6 +306,7 @@ function handleServerEvent(msg: JsonMap): void {
       }
       if (!state.listening) {
         capture.stop()
+        state.asrTranscribing = false
         setSubtitle('收音已结束')
       }
       refreshStatusUI()
@@ -310,7 +315,9 @@ function handleServerEvent(msg: JsonMap): void {
       setSubtitle(msg.loading ? String(msg.message || '模型加载中…') : (state.listening ? '请开始说话…' : ''))
       break
     case 'asr_transcribing':
+      state.asrTranscribing = Boolean(msg.active)
       if (msg.active) setSubtitle('云端语音识别中…')
+      refreshStatusUI()
       break
     case 'polishing':
       if (msg.active) setSubtitle('LLM 口述整理中…')
@@ -319,7 +326,9 @@ function handleServerEvent(msg: JsonMap): void {
       if (msg.text) setSubtitleSegments(msg.segments, msg.text)
       break
     case 'asr_final':
+      state.asrTranscribing = false
       setSubtitleSegments(msg.segments, msg.text || '')
+      refreshStatusUI()
       break
     case 'auto_submit_pending':
       setSubtitle(`即将发送：${String(msg.text || '')}（${Math.round(Number(msg.delayMs || 0))}ms 内继续开口可合并）`)
@@ -342,7 +351,9 @@ function handleServerEvent(msg: JsonMap): void {
       setSubtitle(`识别出错：${String(msg.message || '')}`)
       break
     case 'utterance_empty':
+      state.asrTranscribing = false
       setSubtitle('未听到清晰语音，请靠近麦克风再试')
+      refreshStatusUI()
       break
     case 'turn_started': {
       lastTurnId = String(msg.turnId || '')
@@ -392,12 +403,16 @@ function handleServerEvent(msg: JsonMap): void {
       player.pushAudio(String(msg.turnId || ''), String(msg.data || ''), String(msg.mime || 'audio/mpeg'))
       break
     case 'tts_idle':
+      state.ttsBusy = false
+      refreshStatusUI()
+      break
     case 'tts_error':
-      if (type === 'tts_error') showToast(`语音合成失败：${String(msg.message || '')}（回复文字仍保留）`)
+      showToast(`语音合成失败：${String(msg.message || '')}（回复文字仍保留）`)
       break
     case 'tts_cancelled':
       player.cancel()
       state.ttsPlaying = false
+      state.ttsBusy = false
       refreshStatusUI()
       break
     case 'turn_error':
@@ -422,9 +437,6 @@ function handleServerEvent(msg: JsonMap): void {
       toolCards.clear()
       currentTextBubble = null
       setSubtitle('已清空会话记忆')
-      break
-    case 'barge_in_ack':
-      player.cancel()
       break
     case 'model_progress': {
       const bar = qs<HTMLProgressElement>('modelProgressBar')
@@ -456,11 +468,7 @@ function startMic(mode?: string): void {
   capture.start()
     .then(() => {
       state.aecActive = capture.aecActive
-      ring.clear()
       sendJson({ type: 'start_listening', mode: m })
-      if (!state.aecActive && state.bargeIn) {
-        showToast('浏览器未确认开启回声消除(AEC)：外放播放时请用「打断 Esc」按钮打断，或佩戴耳机')
-      }
       setSubtitle('请说话…')
       refreshStatusUI()
     })
@@ -475,20 +483,27 @@ function stopMic(): void {
   sendJson({ type: 'stop_listening' })
 }
 
+/** Stop the active reply/TTS only; microphone listening is an independent subsystem and keeps running. */
 function interruptEverything(): void {
   player.cancel()
+  state.ttsPlaying = false
+  state.ttsBusy = false
   if (activeConfirmCallId) {
     sendJson({ type: 'confirm_tool', callId: activeConfirmCallId, approved: false })
     activeConfirmCallId = null
     qs('confirmModal').classList.add('hidden')
   }
-  if (state.listening) {
-    capture.stop()
-    sendJson({ type: 'cancel_utterance' })
-  }
   sendJson({ type: 'stop_turn' })
-  state.listening = false
-  setSubtitle('已打断')
+  setSubtitle(state.listening ? '已停止当前回复（收音保持开启）' : '已停止当前回复')
+  refreshStatusUI()
+}
+
+/** Stop TTS playback/synthesis only; ASR and agent state are untouched. */
+function stopTts(): void {
+  player.cancel()
+  state.ttsPlaying = false
+  state.ttsBusy = false
+  sendJson({ type: 'stop_tts' })
   refreshStatusUI()
 }
 
@@ -523,6 +538,7 @@ function bindUiEvents(): void {
     state.mode = (e.target as HTMLSelectElement).value
   })
   qs('interruptBtn').addEventListener('click', interruptEverything)
+  qs('stopTtsBtn').addEventListener('click', stopTts)
   qs('clearBtn').addEventListener('click', () => sendJson({ type: 'clear_chat' }))
   qs('sendBtn').addEventListener('click', submitTextInput)
   qs<HTMLTextAreaElement>('inputBox').addEventListener('keydown', (ev) => {
@@ -716,7 +732,6 @@ function fillSettingsForm(view: { settings: JsonMap; secrets: Record<string, { c
   setVal('cfg-workspaceRoot', s.agent.workspaceRoot)
   setCheck('cfg-autoSubmit', s.voice.autoSubmit)
   setVal('cfg-autoSubmitDelayMs', s.voice.autoSubmitDelayMs ?? 800)
-  setCheck('cfg-bargeIn', s.voice.bargeIn)
   setCheck('cfg-confirmDangerous', s.agent.confirmDangerous)
   setVal('cfg-commandTimeoutSec', s.agent.commandTimeoutMs ? Math.round(Number(s.agent.commandTimeoutMs) / 1000) : 30)
   for (const def of Object.values(KEY_FIELD_DEF)) qs<HTMLInputElement>(def.inputId).value = ''
@@ -784,7 +799,6 @@ async function saveSettings(): Promise<void> {
 
   put('voice', 'autoSubmit', getCheck('cfg-autoSubmit'))
   put('voice', 'autoSubmitDelayMs', Number(getVal('cfg-autoSubmitDelayMs')))
-  put('voice', 'bargeIn', getCheck('cfg-bargeIn'))
 
   for (const [name, def] of Object.entries(KEY_FIELD_DEF)) {
     const typed = qs<HTMLInputElement>(def.inputId).value.trim()
@@ -803,7 +817,6 @@ async function saveSettings(): Promise<void> {
     }
     state.settingsView = view
     state.backend = String((view.settings.asr as JsonMap).backend)
-    state.bargeIn = Boolean((view.settings.voice as JsonMap).bargeIn)
     state.autoSubmit = Boolean((view.settings.voice as JsonMap).autoSubmit)
     state.effectiveWorkspaceRoot = view.effectiveWorkspaceRoot
     qs('workspaceTip').textContent = `工作区: ${view.effectiveWorkspaceRoot}`
@@ -848,7 +861,6 @@ async function init(): Promise<void> {
     }
     state.settingsView = view
     state.backend = String((view.settings.asr as JsonMap).backend)
-    state.bargeIn = Boolean((view.settings.voice as JsonMap).bargeIn)
     state.autoSubmit = Boolean((view.settings.voice as JsonMap).autoSubmit)
     state.effectiveWorkspaceRoot = view.effectiveWorkspaceRoot
     qs('workspaceTip').textContent = `工作区: ${view.effectiveWorkspaceRoot}`

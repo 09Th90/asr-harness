@@ -210,6 +210,10 @@ try {
   const beforeCount = events.filter(e => e.type === 'turn_done').length
   ws.send(JSON.stringify({ type: 'send_text', text: '慢速长回复测试' }))
   await waitFor(m => m.type === 'llm_delta' && m.delta.includes('第2段'))
+  // stop_tts must be independent from the agent/ASR: it must not abort the active turn.
+  ws.send(JSON.stringify({ type: 'stop_tts' }))
+  await sleep(300)
+  assert.equal(events.filter(e => e.type === 'turn_done').length, beforeCount, 'stop_tts must not abort the active turn')
   ws.send(JSON.stringify({ type: 'stop_turn' }))
   await waitFor(() => events.filter(e => e.type === 'turn_done').length > beforeCount)
   const abortedDone = events.filter(e => e.type === 'turn_done').slice(-1)[0]

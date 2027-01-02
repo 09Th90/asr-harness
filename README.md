@@ -69,7 +69,7 @@ pnpm start
 
 ---
 
-## 3. 交互模式、打断与工具安全
+## 3. 交互模式、ASR / TTS 独立控制与工具安全
 
 ### 三种收音模式（主界面下拉框切换）
 | 模式 | 行为 |
@@ -81,12 +81,16 @@ pnpm start
 - 词表纠错：设置里可填 `原文1 | 别名 => 替换后`（每行一条），例如 `凝光 | 灵光 => 凝光`。拉丁词按整词边界大小写不敏感替换，词内空格可省略。
 - 口述润色（默认关闭）：开启后先经一次 LLM 整理（去口头禅、自我纠正只留最终意图；提示词明确「只润色不执行」），超时（默认 15s）或失败自动回退 ASR 原文。
 
-### 打断（Barge-in）与防自打断
-- **手动打断（任何情况下都可靠）**：按键盘 `Esc` 或点「打断」按钮——立即终止当前 TTS 播放、清空未播句队列、取消正在流的 LLM 请求和正在执行的工具。
-- **自动开口打断**：
-  - 浏览器 `getUserMedia` 默认开启 `echoCancellation` + `noiseSuppression`（关闭 AGC）。
-  - 前端播放 TTS 时：只有浏览器回报 `echoCancellation` 生效、且麦克风收到持续约 400ms 的较高能量语音（RMS 阈值）时，才会自动打断，并把预录环中打断前约 350ms 音频拼回新识别段，避免吃掉开头字。
-  - 如果浏览器未确认 AEC 生效（或戴耳机前外放回声较大），程序**不会用声音自动打断**，防止扬声器里 Agent 自己的声音把自己打断；此时请按 `Esc` 或点「打断」按钮。戴耳机是最干净的全双工体验。
+### ASR 与 TTS 解耦：各自独立、互不干涉
+- **模块独立**：`src/asr/service.ts`（`AsrService`）只负责麦克风采集、端点检测、本地/云端识别、词表替换、口述润色与上下文断句；`src/tts/service.ts`（`TtsService`）只负责流式分句、`sanitizeForSpeech` 与 `TtsQueue` 合成。两个目录源码零交叉引用，也都不引用 Agent；`src/voice-controller.ts` 仅做会话编排（识别定稿 → 自动提交策略 → Agent → 可选朗读），并新增独立单元测试保证这条边界。
+- **运行时互不干涉**：
+  - 开始/停止收音、取消当前话段（`start_listening` / `stop_listening` / `cancel_utterance`）只改 ASR 状态，不再取消正在进行的 TTS 合成/朗读，也不中断 Agent。
+  - TTS 合成、播放、报错或取消都不会阻塞/停止麦克风：前端只要处于收音状态就持续上行 PCM，不再在朗读时丢弃音频；麦克风按钮只表示收音状态。
+  - 「🔇 停止朗读」或 `stop_tts` 只取消 TTS（播放器立即静音、未播句丢弃），收音与 Agent 任务继续。
+  - 「打断 Esc」或 `stop_turn` 停止当前 Agent 回复及其朗读，**不关闭麦克风**；`Esc` 同时关闭危险命令确认弹窗。
+  - 顶栏拆成三个状态：连接/Agent 状态、`ASR 未收音/聆听中/识别中`、`TTS 空闲/合成中/朗读中`。
+  - 自动朗读由协调层在 Agent 回复流式到达时调用 `TtsService`（设置里可关闭「开启语音朗读」）；自动提交合并窗口等识别后策略同样在协调层。
+- **已移除自动开口打断（barge-in）**：删除前端 AEC 能量门控与设置项 `voice.bargeIn`。旧 `barge_in` 协议消息仅作为“重新开始当前话段（可带预录）”的 ASR 兼容入口，不再取消 TTS/Agent。使用外放时建议佩戴耳机或调低音量，避免播报声混入麦克风（ASR 仍会照常识别）。
 
 ### 内置工具与二次确认
 Agent Loop 基于 OpenAI 兼容 `POST {baseUrl}/chat/completions`（SSE 流式 + `tools`），严格按 `tool_calls` ↔ `role: "tool"` 配对拼装，支持多工具并行、分片 `arguments` 重组、参数 JSON/zod 校验失败回喂自我修正、最大步数（默认 12）上限收尾，以及超出 token 预算时按「轮」压缩旧历史（不留孤儿 tool 消息）。
@@ -145,15 +149,16 @@ Agent Loop 基于 OpenAI 兼容 `POST {baseUrl}/chat/completions`（SSE 流式 +
 
 ```text
 浏览器 (http://127.0.0.1:<port>/?token=...)
- ├─ AudioWorklet 16kHz 单声道 PCM + 原生 AEC + 2s 预录环 + 外放回声门控
+ ├─ AudioWorklet 16kHz 单声道 PCM（独立上行；不因 TTS 播放而门控）
  ├─ WebSocket /ws（二进制 PCM 上行；JSON 控制/字幕/工具事件/TTS 音频帧下行）
- └─ 对话流、工具折叠卡、实时字幕、设置抽屉、危险命令确认弹窗
+ └─ 对话流、工具折叠卡、实时字幕、ASR/TTS 独立状态与停止朗读、设置抽屉、危险命令确认弹窗
                 │
 Node 主服务 dist/index.js（只绑 127.0.0.1；Origin 白名单 + 随机 256-bit token；端口占用自动顺延 20 个）
- ├─ ASR Router ── 本地独立子进程（zipformer 流式 + VAD + SenseVoice worker）/ 三个云端 ASR
- ├─ 词表替换 → 可选 LLM 口述润色（超时回退原文）
- ├─ Agent Loop（多轮上下文 + SSE tool_calls + 12 步上限 + AbortSignal + 确认挂起/恢复）
- └─ 分句器 → TtsQueue（epoch 代际隔离，串行合成，打断即丢弃旧代音频）→ Edge / OpenAI TTS
+ ├─ AsrService（独立模块）── ASR Router ── 本地独立子进程（zipformer 流式 + VAD + SenseVoice worker）/ 三个云端 ASR
+ │     └─ 词表替换 → 可选 LLM 口述润色（超时回退原文）→ 上下文断句 → ASR 事件
+ ├─ VoiceController（仅会话编排）── 自动提交策略 → Agent Loop（多轮上下文 + SSE tool_calls + AbortSignal + 确认挂起/恢复）
+ └─ TtsService（独立模块）── 分句器 + sanitizeForSpeech → TtsQueue（epoch 代际隔离，串行合成）→ Edge / OpenAI TTS
+       ▲ Agent 回复流式 delta 由编排层按需送入；ASR 与 TTS 之间无任何直接调用
 ```
 
 - 服务只监听 `127.0.0.1`。每次启动生成 32 字节随机 token；REST `/api/*` 和 WebSocket 升级均校验 Origin（仅允许本服务端口的 localhost/127.0.0.1）与 token（URL query 或 `Authorization: Bearer`），防恶意网页跨站连本机端口执行命令（CSRF/DNS Rebinding）。
@@ -169,8 +174,8 @@ Set-Location -LiteralPath "G:\Agent Work\软件开发\asr harness"
 
 pnpm run typecheck     # tsc --noEmit（服务端 + 子进程 + 前端）
 pnpm run build         # esbuild 打包 dist/（原子替换，避免 Windows 文件锁半写）
-pnpm run test          # vitest 单元测试（41 个用例，含多语言上下文断句与音频分块）
-pnpm run e2e:mock      # 真实子进程端到端：mock LLM SSE -> 工具调用 -> 多轮 -> 中途打断 + token/Origin 鉴权
+pnpm run test          # vitest 单元测试（45 个用例，含多语言上下文断句、音频分块与 ASR/TTS 解耦）
+pnpm run e2e:mock      # 真实子进程端到端：mock LLM SSE -> 工具调用 -> 多轮 -> stop_tts 不影响任务 / stop_turn 中途打断 + token/Origin 鉴权
 pnpm run prefetch -- --mirror --sense   # 命令行预下载模型（可加 --en 下载英文模型；日语/韩语复用 SenseVoice，无需额外模型）
 pnpm run smoke:asr -- --lang zh         # 真实 fork dist/asr/local-child.mjs，合成中文语音并做流式+定稿冒烟
 pnpm run smoke:asr -- --lang ja         # 日语 SenseVoice-only：验证增量 partial + 定稿（可加 --text "自定义句子" 测长句）
@@ -200,9 +205,9 @@ pnpm start             # 启动服务并自动打开浏览器
    - 戴耳机（或扬声器音量调小），点「🎙 开始说话」，说：“现在几点了？”停顿 2 秒。
    - 预期：字幕先出流式中间结果，随后 `asr_final` 出带标点文本，界面出现 `get_time` 工具卡片（✓ 完成），语音播报时间。
    - 再说：“在工作区里新建一个 hello.txt，内容写 hello”（工作区默认父目录 `G:\Agent Work\软件开发`），看 `write_file` 卡片结果。测完可手动删除该测试文件。
-3. **打断与危险确认（约 60 秒）**
-   - 让它讲一个长故事，在它正在朗读时点「打断」或按 `Esc`：预期声音立刻停、未播句不再念。
-   - 确保开着 AEC 且未戴耳机时，小声外放不会被误打断；若 AEC 提示未生效，会出现提示条，改用手动 `Esc`。
+3. **独立控制与危险确认（约 60 秒）**
+   - 让它讲一个长故事：朗读时点「🔇 停止朗读」——预期声音立即停，但麦克风状态仍为“聆听中”，Agent 任务不被打断；再次朗读时点「打断 Esc」——回复与朗读停止，收音仍保持开启。
+   - 在朗读期间点「🎙 开始说话」：预期开始收音不会打断当前朗读（TTS 状态仍可能显示“朗读中”，麦克风照常上行）；戴耳机可避免播报声混入识别。
    - 语音说：“删除某某测试文件”——预期弹出确认卡片显示完整命令；点「拒绝」或按 `Esc`，文件不会被删，界面工具卡显示“已拒绝/取消”。
 
 ## 8. 排障速查

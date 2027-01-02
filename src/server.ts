@@ -235,7 +235,10 @@ export async function startServer(options: {
           void controller.cancelUtterance()
           break
         case 'barge_in':
-          controller.handleBargeIn(typeof msg.preRollBase64 === 'string' ? msg.preRollBase64 : undefined)
+          controller.handleBargeIn(connSymbol, typeof msg.preRollBase64 === 'string' ? msg.preRollBase64 : undefined)
+          break
+        case 'stop_tts':
+          controller.stopTts()
           break
         case 'stop_turn':
           controller.stopCurrentTurn()

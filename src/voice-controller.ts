@@ -1,23 +1,10 @@
-import type { ConfigManager, AppConfig } from './config.js'
-import { parseReplacementText } from './config.js'
-import { AsrManager, type LocalStreamingSession } from './asr/router.js'
-import { applyReplacements } from './asr/replacements.js'
-import { concatFloat32 } from './asr/wav.js'
-import { joinVoiceText, normalizeLanguageTag, splitAsrSentences, type AsrLanguage } from './asr/sentences.js'
-import { modelPathsFor } from './asr/model-download.js'
-import { stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import type { ConfigManager } from './config.js'
 import { AgentSessionRunner } from './agent/loop.js'
-import { TtsQueue } from './tts/queue.js'
-import { sanitizeForSpeech } from './tts/segmenter.js'
-import { SentenceSegmenter } from './tts/segmenter.js'
-import { createDynamicTts, type DynamicTtsHandle } from './tts/factory.js'
-import { EdgeTtsEngine } from './tts/edge.js'
-import { OpenAiTtsEngine } from './tts/openai.js'
-import type { TtsEngine } from './tts/types.js'
-import { polishTranscript } from './polish/polish.js'
 import { streamChatCompletion } from './agent/llm-client.js'
-import { errorMessageOf, AppError } from './errors.js'
+import { AsrService, type AsrFinalResult, type MicMode } from './asr/service.js'
+import { joinVoiceText, normalizeLanguageTag, splitAsrSentences } from './asr/sentences.js'
+import { TtsService } from './tts/service.js'
+import { errorMessageOf } from './errors.js'
 import { redactSecrets } from './redact.js'
 
 export interface VoiceControllerHooks {
@@ -25,89 +12,104 @@ export interface VoiceControllerHooks {
   sendToOwner: (ownerToken: symbol, message: Record<string, unknown>) => void
 }
 
-export type MicMode = 'toggle' | 'hold' | 'once'
+export type { MicMode }
 
 interface ActiveTurnInfo {
   turnId: string
 }
 
+/**
+ * Conversation orchestrator. It wires three independent subsystems together:
+ *   - AsrService: mic → transcript (never touches TTS/agent)
+ *   - TtsService: text → speech audio (never touches ASR/agent)
+ *   - AgentSessionRunner: LLM/tool loop
+ * Auto-submit, auto-read-aloud and explicit user stop commands are policy implemented here.
+ */
 export class VoiceController {
-  readonly asr: AsrManager
+  readonly asr: AsrService
+  readonly tts: TtsService
   readonly runner: AgentSessionRunner
-  private readonly tts: DynamicTtsHandle
-  private readonly ttsQueue: TtsQueue
-
-  private micMode: MicMode = 'toggle'
-  private listening = false
-  private ownerSymbol: symbol | null = null
-
-  private localSession: LocalStreamingSession | null = null
-  private sessionInitPromise: Promise<LocalStreamingSession | null> | null = null
-  private sessionGen = 0
-  private pendingChunks: Float32Array[] = []
-  private pendingSamples = 0
-
-  private utteranceEpoch = 0
-  private utteranceText = ''
-  private utterancePcm: Float32Array[] = []
-  private utteranceSamples = 0
-  private hasSpeech = false
-  private lastSpeechAt = 0
-  private endpointTimer: NodeJS.Timeout | null = null
-  private finalizing = false
-  private feedChain: Promise<unknown> = Promise.resolve()
-  private lastFeedErrorAt = 0
-  private lastFeedErrorText = ''
-  private crashRecoveryTimer: NodeJS.Timeout | null = null
 
   private turnChain: Promise<void> = Promise.resolve()
   private activeTurn: ActiveTurnInfo | null = null
-  private ttsSynthBusy = false
   private pendingAutoSubmitText = ''
   private autoSubmitTimer: NodeJS.Timeout | null = null
 
   constructor(
-    private readonly projectDir: string,
+    projectDir: string,
     private readonly config: ConfigManager,
     private readonly hooks: VoiceControllerHooks,
   ) {
-    this.asr = new AsrManager({
-      modelCacheDir: join(projectDir, 'models'),
-      replacements: () => parseReplacementText(this.config.get().asr.replacementsText),
+    this.asr = new AsrService({
+      projectDir,
+      getConfig: () => this.config.get(),
+      redact: message => redactSecrets(message, this.knownSecrets()),
+      events: {
+        onListeningChanged: (active, mode) => {
+          this.hooks.broadcast({ type: 'listening_changed', active, mode })
+          this.broadcastState()
+        },
+        onPartial: (info) => {
+          this.hooks.broadcast({
+            type: 'asr_partial',
+            text: info.text,
+            segments: info.segments,
+            ...(info.speaking !== undefined ? { speaking: info.speaking } : {}),
+          })
+        },
+        onLoading: (loading, message) => {
+          if (message) this.hooks.broadcast({ type: 'asr_loading', loading, message })
+          else this.hooks.broadcast({ type: 'asr_loading', loading })
+        },
+        onNotice: message => this.hooks.broadcast({ type: 'asr_notice', message }),
+        onTranscribing: active => this.hooks.broadcast({ type: 'asr_transcribing', active }),
+        onPolishing: active => this.hooks.broadcast({ type: 'polishing', active }),
+        onError: message => this.hooks.broadcast({ type: 'asr_error', message }),
+        onSpeechActivity: () => this.handleSpeechActivity(),
+        onUtteranceCancelled: () => {
+          this.hooks.broadcast({ type: 'utterance_cancelled' })
+          this.hooks.broadcast({ type: 'asr_partial', text: '', segments: [] })
+        },
+        onUtteranceEmpty: () => this.hooks.broadcast({ type: 'utterance_empty' }),
+        onFinal: result => this.handleAsrFinal(result),
+        onStateChanged: () => this.broadcastState(),
+        onModelProgress: progress => this.hooks.broadcast({ type: 'model_progress', ...progress }),
+        onModelReady: () => this.hooks.broadcast({ type: 'model_ready' }),
+        onModelError: message => this.hooks.broadcast({ type: 'model_error', message }),
+      },
     })
+
+    this.tts = new TtsService({
+      getConfig: () => this.config.get().tts,
+      events: {
+        onAudio: (frame) => {
+          this.hooks.broadcast({
+            type: 'tts_audio',
+            turnId: frame.turnId,
+            seq: frame.seq,
+            text: frame.text,
+            mime: frame.mime,
+            data: frame.buf.toString('base64'),
+          })
+        },
+        onError: (info) => {
+          this.hooks.broadcast({ type: 'tts_error', turnId: info.turnId, message: redactSecrets(info.message, this.knownSecrets()) })
+        },
+        onIdle: (turnId) => {
+          this.hooks.broadcast({ type: 'tts_idle', turnId })
+          this.broadcastState()
+        },
+        onCancelled: (info) => {
+          this.hooks.broadcast({ type: 'tts_cancelled', ...(info.turnId ? { turnId: info.turnId } : {}) })
+          this.broadcastState()
+        },
+        onStateChanged: () => this.broadcastState(),
+      },
+    })
+
     this.runner = new AgentSessionRunner({
       getConfig: () => this.config.get(),
-      projectDir: this.projectDir,
-    })
-    this.tts = createDynamicTts(() => this.config.get().tts)
-    this.ttsQueue = new TtsQueue(this.tts.engine, {
-      onAudio: (frame) => {
-        this.hooks.broadcast({
-          type: 'tts_audio',
-          turnId: frame.turnId,
-          seq: frame.seq,
-          text: frame.text,
-          mime: frame.mime,
-          data: frame.buf.toString('base64'),
-        })
-      },
-      onError: (info) => {
-        this.hooks.broadcast({ type: 'tts_error', turnId: info.turnId, message: redactSecrets(info.message, this.knownSecrets()) })
-      },
-      onIdle: (turnId) => {
-        this.ttsSynthBusy = false
-        this.hooks.broadcast({ type: 'tts_idle', turnId })
-        this.broadcastState()
-      },
-    }, { maxRetries: 1, retryDelayMs: 300 })
-
-    // Swap TtsQueue's underlying engine reference dynamically via proxy-like delegation.
-    ;(this.ttsQueue as unknown as { engine: TtsEngine }).engine = new Proxy({} as TtsEngine, {
-      get: (_target, prop: string) => {
-        const current = this.tts.engine as unknown as Record<string, unknown>
-        const value = current[prop]
-        return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(current) : value
-      },
+      projectDir,
     })
   }
 
@@ -119,189 +121,103 @@ export class VoiceController {
   private broadcastState(): void {
     this.hooks.broadcast({
       type: 'state',
-      listening: this.listening,
-      mode: this.micMode,
+      listening: this.asr.isListening(),
+      mode: this.asr.getMode(),
       agentBusy: this.runner.isRunning,
-      ttsBusy: this.ttsSynthBusy,
+      ttsBusy: this.tts.isBusy(),
     })
   }
 
-  private resetUtteranceBuffers(): void {
-    this.utteranceEpoch += 1
-    this.utteranceText = ''
-    this.utterancePcm = []
-    this.utteranceSamples = 0
-    this.hasSpeech = false
-    this.lastSpeechAt = Date.now()
-  }
+  // ── ASR (mic) controls: independent from TTS/agent ──────────────────────────
 
   /** Handle start_listening from browser. ownerId identifies the WebSocket connection. */
   async startListening(ownerId: symbol, mode?: MicMode): Promise<void> {
-    if (mode) this.micMode = mode
-    // Explicitly opening mic cancels any ongoing reply/TTS so user can speak right away.
-    if (this.runner.isRunning || this.ttsSynthBusy) this.interruptAll()
-
-    this.listening = true
-    this.ownerSymbol = ownerId
-    this.pendingChunks = []
-    this.pendingSamples = 0
-    this.resetUtteranceBuffers()
-    this.startEndpointTimer()
-    this.hooks.broadcast({ type: 'listening_changed', active: true, mode: this.micMode })
-    this.broadcastState()
-
-    const cfg = this.config.get()
-    if (cfg.asr.backend === 'local') {
-      this.ensureLocalSessionForListening()
-    } else {
-      this.hooks.broadcast({ type: 'asr_notice', message: `已开启 ${cfg.asr.backend} 云端识别，说完话自动上传识别` })
-    }
+    await this.asr.startListening(ownerId, mode)
   }
 
-  private ensureLocalSessionForListening(): Promise<LocalStreamingSession | null> {
-    if (this.localSession) return Promise.resolve(this.localSession)
-    if (this.sessionInitPromise) return this.sessionInitPromise
-
-    const myGen = ++this.sessionGen
-    this.hooks.broadcast({ type: 'asr_loading', loading: true, message: '正在准备本地 ASR 模型（首次需下载模型，已缓存则秒开）…' })
-    const task = this.asr.createLocalSession(this.config.get().asr, {
-      onPartial: (p) => {
-        if (!this.listening || myGen !== this.sessionGen) return
-        this.utteranceText = p.text
-        if (p.speaking) {
-          this.hasSpeech = true
-          this.lastSpeechAt = Date.now()
-        }
-        this.hooks.broadcast({ type: 'asr_partial', text: p.text, segments: p.text ? splitAsrSentences(p.text, this.currentAsrLanguage()) : [], speaking: p.speaking })
-      },
-      onCrash: (msg) => {
-        if (myGen !== this.sessionGen) return
-        this.localSession = null
-        this.sessionInitPromise = null
-        const restarting = this.listening && this.config.get().asr.backend === 'local'
-        this.hooks.broadcast({
-          type: 'asr_error',
-          message: redactSecrets(
-            `本地 ASR 子进程异常退出：${msg}${restarting ? '（正在自动重启，麦克风保持开启）' : '（可在设置中重新开启麦克风）'}`,
-            this.knownSecrets(),
-          ),
-        })
-        this.broadcastState()
-        if (restarting) {
-          // Long monologues keep streaming through a fatal WASM trap: rebuild the child + session
-          // so the rest of the speech is still recognised instead of being dropped silently.
-          if (this.crashRecoveryTimer) clearTimeout(this.crashRecoveryTimer)
-          this.crashRecoveryTimer = setTimeout(() => {
-            this.crashRecoveryTimer = null
-            if (this.listening && !this.localSession && !this.sessionInitPromise) {
-              void this.ensureLocalSessionForListening()
-            }
-          }, 600)
-          this.crashRecoveryTimer.unref?.()
-        }
-      },
-    }).then(session => {
-      if (myGen !== this.sessionGen || !this.listening) {
-        void session.close()
-        return null
-      }
-      this.localSession = session
-      this.sessionInitPromise = null
-      this.hooks.broadcast({ type: 'asr_loading', loading: false })
-      this.broadcastState()
-      const buffered = this.pendingChunks
-      this.pendingChunks = []
-      this.pendingSamples = 0
-      for (const chunk of buffered) this.enqueueLocalFeed(session, chunk)
-      return session
-    }).catch(err => {
-      this.sessionInitPromise = null
-      this.hooks.broadcast({ type: 'asr_loading', loading: false })
-      this.hooks.broadcast({ type: 'asr_error', message: redactSecrets(`本地 ASR 初始化失败：${errorMessageOf(err)}`, this.knownSecrets()) })
-      this.listening = false
-      this.ownerSymbol = null
-      this.stopEndpointTimer()
-      this.hooks.broadcast({ type: 'listening_changed', active: false })
-      this.broadcastState()
-      return null
-    })
-    this.sessionInitPromise = task
-    return task
-  }
-
-  private enqueueLocalFeed(session: LocalStreamingSession, pcm: Float32Array): void {
-    this.feedChain = this.feedChain.then(() => session.feed(pcm)).catch(err => {
-      const message = redactSecrets(`ASR 音频处理失败：${errorMessageOf(err)}`, this.knownSecrets())
-      // One broken child rejects every following 100ms chunk; surface the error once per burst.
-      const now = Date.now()
-      if (message === this.lastFeedErrorText && now - this.lastFeedErrorAt < 4000) return
-      this.lastFeedErrorAt = now
-      this.lastFeedErrorText = message
-      this.hooks.broadcast({ type: 'asr_error', message })
-    })
+  async stopListening(): Promise<void> {
+    await this.asr.stopListening()
   }
 
   handleAudio(ownerId: symbol, pcmBytes: Uint8Array): void {
-    if (!this.listening || this.ownerSymbol !== ownerId) return
-    if (pcmBytes.byteLength === 0 || pcmBytes.byteLength % 4 !== 0 || pcmBytes.byteLength > 8 * 1024 * 1024) return
-    const copy = new Uint8Array(pcmBytes.byteLength)
-    copy.set(pcmBytes)
-    const pcm = new Float32Array(copy.buffer)
-    const rms = computeRms(pcm)
+    this.asr.handleAudio(ownerId, pcmBytes)
+  }
 
-    const cfg = this.config.get()
-    if (cfg.asr.backend === 'local') {
-      const session = this.localSession
-      if (session) {
-        this.enqueueLocalFeed(session, pcm)
-      } else if (this.pendingSamples < 15 * 16000) {
-        this.pendingChunks.push(pcm)
-        this.pendingSamples += pcm.length
-      }
-      if (rms >= cfg.voice.silenceRms) {
-        if (this.autoSubmitTimer) {
-          clearTimeout(this.autoSubmitTimer)
-          this.autoSubmitTimer = null
-          this.hooks.broadcast({ type: 'auto_submit_paused', text: this.pendingAutoSubmitText })
+  async cancelUtterance(): Promise<void> {
+    this.clearAutoSubmitTimer(true)
+    await this.asr.cancelUtterance()
+  }
+
+  /** Legacy barge-in entry: starts a fresh ASR utterance with pre-roll; never stops TTS/agent. */
+  handleBargeIn(ownerId: symbol, preRollBase64?: string): void {
+    this.clearAutoSubmitTimer(true)
+    let preRoll: Float32Array | undefined
+    if (preRollBase64) {
+      try {
+        const bytes = Buffer.from(preRollBase64, 'base64')
+        if (bytes.byteLength > 0 && bytes.byteLength % 4 === 0) {
+          const aligned = new Uint8Array(bytes.byteLength)
+          bytes.copy(aligned)
+          preRoll = new Float32Array(aligned.buffer)
         }
-        this.hasSpeech = true
-        this.lastSpeechAt = Date.now()
+      } catch {
+        preRoll = undefined
       }
-      this.utteranceSamples += pcm.length
-      if (this.utteranceSamples > 55 * 16000) void this.finalizeUtterance('max_length')
-    } else {
-      this.utterancePcm.push(pcm)
-      this.utteranceSamples += pcm.length
-      if (rms >= cfg.voice.silenceRms) {
-        if (this.autoSubmitTimer) {
-          clearTimeout(this.autoSubmitTimer)
-          this.autoSubmitTimer = null
-          this.hooks.broadcast({ type: 'auto_submit_paused', text: this.pendingAutoSubmitText })
-        }
-        this.hasSpeech = true
-        this.lastSpeechAt = Date.now()
-      }
-      if (this.hasSpeech && this.utteranceSamples > 55 * 16000) void this.finalizeUtterance('max_length')
+    }
+    this.asr.startBargeIn(ownerId, preRoll)
+    this.hooks.broadcast({ type: 'barge_in_ack' })
+  }
+
+  // ── TTS controls: independent from ASR/agent ───────────────────────────────
+
+  /** Stop speech synthesis/playback only; ASR listening and the agent turn are untouched. */
+  stopTts(): void {
+    this.tts.cancel('manual')
+  }
+
+  // ── Conversation policy: ASR final → auto submit → agent → read aloud ──────
+
+  private handleSpeechActivity(): void {
+    if (this.autoSubmitTimer) {
+      clearTimeout(this.autoSubmitTimer)
+      this.autoSubmitTimer = null
+      this.hooks.broadcast({ type: 'auto_submit_paused', text: this.pendingAutoSubmitText })
     }
   }
 
-  private startEndpointTimer(): void {
-    this.stopEndpointTimer()
-    this.endpointTimer = setInterval(() => {
-      if (!this.listening || this.finalizing || !this.hasSpeech) return
-      const cfg = this.config.get()
-      // Hold mode only finalizes on explicit release.
-      if (this.micMode === 'hold') return
-      if (Date.now() - this.lastSpeechAt >= cfg.asr.silenceMs) {
-        void this.finalizeUtterance('silence')
-      }
-    }, 120)
-    this.endpointTimer.unref?.()
-  }
-
-  private stopEndpointTimer(): void {
-    if (this.endpointTimer) clearInterval(this.endpointTimer)
-    this.endpointTimer = null
+  private handleAsrFinal(result: AsrFinalResult): void {
+    const cfg = this.config.get()
+    this.hooks.broadcast({
+      type: 'asr_final',
+      text: result.text,
+      segments: result.segments,
+      rawText: result.rawText,
+      polished: result.polished,
+      reason: result.reason,
+    })
+    if (!cfg.voice.autoSubmit) {
+      this.hooks.broadcast({ type: 'draft_text', text: result.text, segments: result.segments })
+      return
+    }
+    const lang = result.lang
+    if (result.mode === 'once') {
+      if (this.asr.isListening()) this.asr.suspendListening()
+      void this.runAgentTurn(result.text)
+    } else if (result.mode === 'toggle' && cfg.voice.autoSubmitDelayMs > 0) {
+      this.pendingAutoSubmitText = this.pendingAutoSubmitText
+        ? joinVoiceText(this.pendingAutoSubmitText, result.text, lang)
+        : result.text
+      this.clearAutoSubmitTimer(false)
+      const text = this.pendingAutoSubmitText
+      const delayMs = cfg.voice.autoSubmitDelayMs
+      this.hooks.broadcast({ type: 'auto_submit_pending', text, segments: splitAsrSentences(text, lang), delayMs })
+      this.autoSubmitTimer = setTimeout(() => this.flushPendingAutoSubmit(), delayMs)
+      this.autoSubmitTimer.unref?.()
+    } else {
+      const merged = this.pendingAutoSubmitText ? joinVoiceText(this.pendingAutoSubmitText, result.text, lang) : result.text
+      this.clearAutoSubmitTimer(true)
+      void this.runAgentTurn(merged)
+    }
   }
 
   private clearAutoSubmitTimer(clearText: boolean): void {
@@ -317,220 +233,13 @@ export class VoiceController {
     if (text) void this.runAgentTurn(text)
   }
 
-  async stopListening(): Promise<void> {
-    this.listening = false
-    this.ownerSymbol = null
-    this.stopEndpointTimer()
-    if (this.crashRecoveryTimer) {
-      clearTimeout(this.crashRecoveryTimer)
-      this.crashRecoveryTimer = null
-    }
-    const hasContent = Boolean(this.utteranceText.trim()) || (this.hasSpeech && this.utteranceSamples > 4000)
-    if (hasContent) {
-      await this.finalizeUtterance('mic_stop')
-    } else {
-      this.resetUtteranceBuffers()
-    }
-    if (this.localSession) {
-      const s = this.localSession
-      this.localSession = null
-      await s.close().catch(() => undefined)
-    }
-    this.sessionInitPromise = null
-    this.sessionGen += 1
-    this.pendingChunks = []
-    this.pendingSamples = 0
-    this.hooks.broadcast({ type: 'asr_partial', text: '', segments: [] })
-    this.hooks.broadcast({ type: 'listening_changed', active: false })
-    this.broadcastState()
-  }
+  // ── Agent turn controls ─────────────────────────────────────────────────────
 
-  async cancelUtterance(): Promise<void> {
-    this.clearAutoSubmitTimer(true)
-    this.resetUtteranceBuffers()
-    this.pendingChunks = []
-    this.pendingSamples = 0
-    if (this.localSession) await this.localSession.reset().catch(() => undefined)
-    this.hooks.broadcast({ type: 'utterance_cancelled' })
-    this.hooks.broadcast({ type: 'asr_partial', text: '', segments: [] })
-    if (this.micMode !== 'toggle' && this.listening) {
-      this.listening = false
-      this.ownerSymbol = null
-      this.stopEndpointTimer()
-      this.hooks.broadcast({ type: 'listening_changed', active: false })
-      this.broadcastState()
-    }
-  }
-
-  /** Called on VAD silence, mic release, or barge-in commit. */
-  private async finalizeUtterance(reason: string): Promise<void> {
-    if (this.finalizing) return
-    this.finalizing = true
-    const cfg = this.config.get()
-    const pcmSnapshot = concatFloat32(this.utterancePcm)
-    const fallbackPreview = this.utteranceText
-    const hadSpeech = this.hasSpeech
-    this.utterancePcm = []
-    this.utteranceSamples = 0
-    this.resetUtteranceBuffers()
-    this.hooks.broadcast({ type: 'asr_partial', text: '', segments: [] })
-
-    const oldSession = this.localSession
-    const oldInit = this.sessionInitPromise
-    this.localSession = null
-    this.sessionInitPromise = null
-    this.sessionGen += 1
-
-    try {
-      let rawText = ''
-      if (cfg.asr.backend === 'local') {
-        if (oldSession) {
-          await this.feedChain.catch(() => undefined)
-          const res = await oldSession.finalize().catch(() => null)
-          rawText = res ? res.text : ''
-          await oldSession.close().catch(() => undefined)
-        } else if (oldInit) {
-          const ready = await oldInit.catch(() => null)
-          if (ready) {
-            await ready.finalize().catch(() => null)
-            await ready.close().catch(() => undefined)
-          }
-        }
-        if (this.listening) {
-          // Prepare next utterance session right away (child stays warm, new streamId).
-          this.ensureLocalSessionForListening()
-        }
-        rawText = applyReplacements(rawText || fallbackPreview, parseReplacementText(cfg.asr.replacementsText)).trim()
-      } else {
-        this.hooks.broadcast({ type: 'asr_transcribing', active: true })
-        try {
-          if (pcmSnapshot.length < 2400) {
-            rawText = ''
-          } else {
-            rawText = await this.asr.transcribeCloud(cfg.asr, {
-              pcm: pcmSnapshot,
-              language: normalizeLanguageTag(cfg.asr.localLanguage),
-              signal: new AbortController().signal,
-            })
-          }
-        } catch (err) {
-          this.hooks.broadcast({ type: 'asr_error', message: redactSecrets(`云端识别失败：${errorMessageOf(err)}`, this.knownSecrets()) })
-          rawText = ''
-        } finally {
-          this.hooks.broadcast({ type: 'asr_transcribing', active: false })
-        }
-        rawText = rawText.trim()
-      }
-
-      if (!rawText.trim()) {
-        if (this.micMode !== 'toggle' && this.listening && reason !== 'max_length') {
-          this.listening = false
-          this.ownerSymbol = null
-          this.stopEndpointTimer()
-          this.hooks.broadcast({ type: 'listening_changed', active: false })
-          this.broadcastState()
-        }
-        this.hooks.broadcast({ type: 'utterance_empty' })
-        return
-      }
-
-      let finalText = rawText
-      let polished = false
-      if (cfg.polish.enabled) {
-        this.hooks.broadcast({ type: 'polishing', active: true })
-        try {
-          const res = await polishTranscript(rawText, {
-            baseUrl: cfg.polish.baseUrl.trim() || cfg.llm.baseUrl,
-            model: cfg.polish.model.trim() || cfg.llm.model,
-            apiKey: cfg.polish.apiKey,
-            timeoutMs: cfg.polish.timeoutMs,
-            systemPrompt: cfg.polish.systemPrompt || undefined,
-          })
-          finalText = res.text
-          polished = res.polished
-        } finally {
-          this.hooks.broadcast({ type: 'polishing', active: false })
-        }
-      }
-
-      const lang = normalizeLanguageTag(cfg.asr.localLanguage)
-      const segments = splitAsrSentences(finalText, lang)
-      this.hooks.broadcast({ type: 'asr_final', text: finalText, segments, rawText, polished, reason })
-      if (cfg.voice.autoSubmit) {
-        if (this.micMode === 'once' && this.listening) {
-          this.listening = false
-          this.ownerSymbol = null
-          this.stopEndpointTimer()
-          this.hooks.broadcast({ type: 'listening_changed', active: false })
-          this.broadcastState()
-          void this.runAgentTurn(finalText)
-        } else if (this.micMode === 'toggle' && cfg.voice.autoSubmitDelayMs > 0) {
-          this.pendingAutoSubmitText = this.pendingAutoSubmitText
-            ? joinVoiceText(this.pendingAutoSubmitText, finalText, lang)
-            : finalText
-          this.clearAutoSubmitTimer(false)
-          const text = this.pendingAutoSubmitText
-          const delayMs = cfg.voice.autoSubmitDelayMs
-          this.hooks.broadcast({ type: 'auto_submit_pending', text, segments: splitAsrSentences(text, lang), delayMs })
-          this.autoSubmitTimer = setTimeout(() => this.flushPendingAutoSubmit(), delayMs)
-          this.autoSubmitTimer.unref?.()
-        } else {
-          const merged = this.pendingAutoSubmitText ? joinVoiceText(this.pendingAutoSubmitText, finalText, lang) : finalText
-          this.clearAutoSubmitTimer(true)
-          void this.runAgentTurn(merged)
-        }
-      } else {
-        this.hooks.broadcast({ type: 'draft_text', text: finalText, segments })
-      }
-    } finally {
-      this.finalizing = false
-    }
-  }
-
-  handleBargeIn(preRollBase64?: string): void {
-    this.interruptAll()
-    // Fresh utterance right after interrupting old reply.
-    this.resetUtteranceBuffers()
-    this.pendingChunks = []
-    this.pendingSamples = 0
-    if (!this.listening) {
-      this.listening = true
-      this.startEndpointTimer()
-      this.hooks.broadcast({ type: 'listening_changed', active: true, mode: this.micMode })
-      this.broadcastState()
-    }
-    if (preRollBase64) {
-      try {
-        const bytes = Buffer.from(preRollBase64, 'base64')
-        const aligned = new Uint8Array(bytes.byteLength)
-        bytes.copy(aligned)
-        const pcm = new Float32Array(aligned.buffer)
-        this.hasSpeech = true
-        this.lastSpeechAt = Date.now()
-        if (this.config.get().asr.backend === 'local') {
-          void this.ensureLocalSessionForListening().then(s => { if (s) this.enqueueLocalFeed(s, pcm) })
-        } else {
-          this.utterancePcm.push(pcm)
-          this.utteranceSamples += pcm.length
-        }
-      } catch {
-        // ignore malformed pre-roll
-      }
-    }
-    this.hooks.broadcast({ type: 'barge_in_ack' })
-  }
-
-  private interruptAll(): void {
+  /** Stop the active agent turn and its speech; ASR listening is untouched. */
+  stopCurrentTurn(): void {
     this.clearAutoSubmitTimer(true)
     if (this.runner.isRunning) this.runner.interrupt()
-    this.ttsQueue.cancel()
-    this.ttsSynthBusy = false
-    this.hooks.broadcast({ type: 'tts_cancelled' })
-    this.broadcastState()
-  }
-
-  stopCurrentTurn(): void {
-    this.interruptAll()
+    this.tts.cancel('turn_stopped')
   }
 
   respondToolConfirm(callId: string, approved: boolean): void {
@@ -538,49 +247,33 @@ export class VoiceController {
   }
 
   clearChat(): void {
-    this.interruptAll()
+    this.clearAutoSubmitTimer(true)
+    if (this.runner.isRunning) this.runner.interrupt()
+    this.tts.cancel('chat_cleared')
     this.runner.clearHistory()
     this.hooks.broadcast({ type: 'chat_cleared' })
-  }
-
-  private currentAsrLanguage(): AsrLanguage {
-    return normalizeLanguageTag(this.config.get().asr.localLanguage)
   }
 
   runAgentTurn(text: string): Promise<void> {
     const cleanText = text.trim()
     if (!cleanText) return Promise.resolve()
-    const inputSegments = splitAsrSentences(cleanText, this.currentAsrLanguage())
+    const inputSegments = splitAsrSentences(cleanText, normalizeLanguageTag(this.config.get().asr.localLanguage))
 
     // Serialize turns through a chain so interrupted turn's cleanup completes before the next starts.
     const runNext = this.turnChain.then(async () => {
       if (this.runner.isRunning) this.runner.interrupt()
       const turnId = `turn-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
-      this.ttsQueue.beginTurn(turnId)
-      this.tts.refresh()
       this.activeTurn = { turnId }
-      this.ttsSynthBusy = false
-
-      const seg = new SentenceSegmenter()
-      const enqueueSpoken = (sentence: string): void => {
-        const clean = sanitizeForSpeech(sentence)
-        if (clean) {
-          this.ttsSynthBusy = true
-          this.ttsQueue.enqueue(clean)
-        }
-      }
+      this.tts.beginTurn(turnId)
 
       this.hooks.broadcast({ type: 'turn_started', turnId, input: cleanText, inputSegments })
       this.broadcastState()
 
-      const cfg = this.config.get()
       try {
         const result = await this.runner.runTurn(cleanText, {
           onDelta: (delta) => {
             this.hooks.broadcast({ type: 'llm_delta', turnId, delta })
-            if (cfg.tts.enabled && this.activeTurn?.turnId === turnId) {
-              for (const s of seg.push(delta)) enqueueSpoken(s)
-            }
+            if (this.activeTurn?.turnId === turnId) this.tts.appendDelta(turnId, delta)
           },
           onStepBoundary: (info) => {
             this.hooks.broadcast({ type: 'llm_step', turnId, step: info.step })
@@ -599,21 +292,14 @@ export class VoiceController {
           },
         }, turnId)
 
-        if (!result.aborted && cfg.tts.enabled && this.activeTurn?.turnId === turnId) {
-          for (const s of seg.flush()) enqueueSpoken(s)
-          this.ttsQueue.finishTurn(turnId)
-          if (!this.ttsSynthBusy) {
-            this.hooks.broadcast({ type: 'tts_idle', turnId })
-          }
-        } else {
-          if (cfg.tts.enabled) {
-            this.ttsQueue.cancel()
-            this.hooks.broadcast({ type: 'tts_cancelled' })
-          }
+        if (!result.aborted && this.activeTurn?.turnId === turnId) {
+          this.tts.finishTurn(turnId)
+        } else if (this.activeTurn?.turnId === turnId) {
+          this.tts.cancel('turn_aborted')
         }
         this.hooks.broadcast({ type: 'turn_done', turnId, text: result.text, aborted: result.aborted, steps: result.steps })
       } catch (err) {
-        this.ttsQueue.cancel()
+        this.tts.cancel('turn_error')
         const message = redactSecrets(errorMessageOf(err), this.knownSecrets())
         this.hooks.broadcast({ type: 'turn_error', turnId, message })
         this.hooks.broadcast({ type: 'turn_done', turnId, text: '', aborted: true, error: true })
@@ -626,59 +312,18 @@ export class VoiceController {
     return runNext
   }
 
+  // ── Settings helpers ────────────────────────────────────────────────────────
+
   async prepareLocalModels(): Promise<{ started: boolean }> {
-    const cfg = this.config.get()
-    void this.asr.prepareLocal(cfg.asr, p => {
-      this.hooks.broadcast({ type: 'model_progress', ...p })
-    }).then(() => {
-      this.asr.refreshRules()
-      this.hooks.broadcast({ type: 'model_ready' })
-    }).catch(err => {
-      this.hooks.broadcast({ type: 'model_error', message: redactSecrets(errorMessageOf(err), this.knownSecrets()) })
-    })
-    return { started: true }
+    return this.asr.prepareLocalModels()
   }
 
   async modelStatus(): Promise<Record<string, { ready: boolean; bytes: number }>> {
-    const out: Record<string, { ready: boolean; bytes: number }> = {}
-    for (const key of ['zh', 'en', 'vad', 'sense'] as const) {
-      const p = modelPathsFor(key, join(this.projectDir, 'models'))
-      const candidates = [p.encoder, p.decoder, p.joiner, p.tokens, p.vadModel, p.model, p.modelTokens].filter((s): s is string => Boolean(s))
-      let bytes = 0
-      let ready = candidates.length > 0
-      for (const f of candidates) {
-        const st = await stat(f).catch(() => null)
-        if (!st || !st.isFile()) { ready = false; break }
-        bytes += st.size
-      }
-      out[key] = { ready, bytes }
-    }
-    return out
+    return this.asr.modelStatus()
   }
 
   async testTts(text?: string): Promise<{ base64: string; mime: string }> {
-    const t = (text ?? '').trim() || '你好，我是你的语音助手，声音测试成功。'
-    const cfg = this.config.get()
-    const engine = this.buildStandaloneTts(cfg.tts)
-    try {
-      const buf = await engine.synthesize(t, { voice: cfg.tts.engine === 'edge' ? cfg.tts.voice : undefined, rate: cfg.tts.rate })
-      return { base64: buf.toString('base64'), mime: engine.mime }
-    } finally {
-      await engine.close().catch(() => undefined)
-    }
-  }
-
-  private buildStandaloneTts(ttsCfg: AppConfig['tts']): TtsEngine {
-    if (ttsCfg.engine === 'openai') {
-      return new OpenAiTtsEngine({
-        baseUrl: ttsCfg.openaiBaseUrl,
-        model: ttsCfg.openaiModel,
-        voice: ttsCfg.openaiVoice,
-        apiKey: ttsCfg.openaiApiKey,
-        rate: ttsCfg.rate,
-      })
-    }
-    return new EdgeTtsEngine({ voice: ttsCfg.voice, rate: ttsCfg.rate })
+    return this.tts.synthesizeOnce(text)
   }
 
   async testLlm(): Promise<{ ok: boolean; reply?: string; error?: string }> {
@@ -706,23 +351,8 @@ export class VoiceController {
   }
 
   async close(): Promise<void> {
-    this.stopEndpointTimer()
     this.runner.interrupt()
-    await this.ttsQueue.close().catch(() => undefined)
     await this.tts.close().catch(() => undefined)
-    await this.asr.closeLocal().catch(() => undefined)
+    await this.asr.close().catch(() => undefined)
   }
-}
-
-function computeRms(samples: Float32Array): number {
-  if (samples.length === 0) return 0
-  let sum = 0
-  const step = Math.max(1, Math.floor(samples.length / 2048))
-  let count = 0
-  for (let i = 0; i < samples.length; i += step) {
-    const v = samples[i]
-    sum += v * v
-    count += 1
-  }
-  return Math.sqrt(sum / Math.max(1, count))
 }

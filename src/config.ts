@@ -58,7 +58,6 @@ const SettingsSchema = z.object({
   voice: z.object({
     autoSubmit: z.boolean().default(true),
     autoSubmitDelayMs: z.number().int().min(0).max(5000).default(800),
-    bargeIn: z.boolean().default(true),
     silenceRms: z.number().min(0.002).max(0.2).default(0.015),
   }).default({}),
 })

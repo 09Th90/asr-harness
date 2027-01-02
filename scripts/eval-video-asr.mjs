@@ -125,7 +125,7 @@ try {
   // 2) isolated server settings: local ASR + chosen language + autoSubmit off (no LLM call)
   await writeFile(join(dataDir, 'settings.json'), JSON.stringify({
     asr: { backend: 'local', localLanguage: lang, useSenseVoice: true, senseITN: true, silenceMs: 1500 },
-    voice: { autoSubmit: false, bargeIn: false },
+    voice: { autoSubmit: false },
   }, null, 2))
 
   // 3) spawn the real server on an ephemeral port

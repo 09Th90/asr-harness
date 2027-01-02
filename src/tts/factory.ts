@@ -9,25 +9,29 @@ export interface DynamicTtsHandle {
   close: () => Promise<void>
 }
 
+/** Default engine construction from TTS config (edge / openai-compatible). */
+export function defaultTtsEngineFactory(cfg: AppConfig['tts']): TtsEngine {
+  if (cfg.engine === 'openai') {
+    return new OpenAiTtsEngine({
+      baseUrl: cfg.openaiBaseUrl,
+      model: cfg.openaiModel,
+      voice: cfg.openaiVoice,
+      apiKey: cfg.openaiApiKey,
+      rate: cfg.rate,
+    })
+  }
+  return new EdgeTtsEngine({ voice: cfg.voice, rate: cfg.rate })
+}
+
 /** Holds the active TTS engine and swaps it atomically only when relevant settings change. */
-export function createDynamicTts(getConfig: () => AppConfig['tts']): DynamicTtsHandle {
+export function createDynamicTts(
+  getConfig: () => AppConfig['tts'],
+  buildEngine: (cfg: AppConfig['tts']) => TtsEngine = defaultTtsEngineFactory,
+): DynamicTtsHandle {
   let signature = ''
   let inner: TtsEngine
   const computeSignature = (cfg: AppConfig['tts']): string =>
     JSON.stringify([cfg.engine, cfg.voice, cfg.rate, cfg.openaiBaseUrl, cfg.openaiModel, cfg.openaiVoice, cfg.openaiApiKey ? 'key' : 'nokey'])
-
-  const buildEngine = (cfg: AppConfig['tts']): TtsEngine => {
-    if (cfg.engine === 'openai') {
-      return new OpenAiTtsEngine({
-        baseUrl: cfg.openaiBaseUrl,
-        model: cfg.openaiModel,
-        voice: cfg.openaiVoice,
-        apiKey: cfg.openaiApiKey,
-        rate: cfg.rate,
-      })
-    }
-    return new EdgeTtsEngine({ voice: cfg.voice, rate: cfg.rate })
-  }
 
   const initial = getConfig()
   signature = computeSignature(initial)
