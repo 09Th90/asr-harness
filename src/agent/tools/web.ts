@@ -1,7 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { z } from 'zod'
-import { AppError } from '../../errors.js'
-import { linkedAbort, readBoundedText } from '../../asr/transport.js'
+import { AppError, linkedAbort, readBoundedText } from '../../config.js'
 import type { ToolDef } from './registry.js'
 
 const webFetchTool: ToolDef = {

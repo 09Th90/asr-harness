@@ -36,7 +36,7 @@ export class MicCapture {
       outputChannelCount: [1],
       processorOptions: { inputRate: ctx.sampleRate },
     })
-    // Keep processor pulled without audible output via zero-gain node.
+
     const silentGain = ctx.createGain()
     silentGain.gain.value = 0
     node.connect(silentGain)

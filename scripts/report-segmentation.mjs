@@ -1,15 +1,5 @@
 #!/usr/bin/env node
-/**
- * Build deliverables from utterances.jsonl produced by scripts/transcribe-video.mjs:
- *   - transcript.srt  (one cue per context-segmented caption line, timestamps proportional inside each utterance)
- *   - transcript.txt  (segmented lines, blank line between utterances)
- *   - segmentation-report.md (context segmentation test: length bounds, invariants, cut-boundary checks, samples)
- *
- * Segments are recomputed with the current dist/asr/sentences.mjs so fixing the splitter only needs
- * `pnpm run build` + re-running this report (no re-transcription).
- *
- * Usage: node scripts/report-segmentation.mjs --out-dir <dir> [--lang ko] [--top 8]
- */
+
 import { readFile, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -42,7 +32,6 @@ const isSpaceLang = lang === 'ko' || lang === 'en'
 const KO_CONJUNCTIONS = ['그래서', '하지만', '그러나', '그리고', '그런데', '그러면', '그러니까', '또는', '및', '그래도', '왜냐하면', '즉', '사실', '예를 들어', '또']
 const KO_ENDINGS = ['요', '죠', '니다', '니까', '네요', '군요', '는데', '지만', '면서', '거나', '도록', '잖아요', '잖아', '어요', '아요', '해요', '할까', '까', '지', '고', '면', '서', '며', '게', '데']
 
-// ---------- load records (dedupe by startSample keeping last, sort) ----------
 const rawLines = (await readFile(recordsPath, 'utf8')).split('\n').filter(Boolean)
 const byStart = new Map()
 let brokenLines = 0
@@ -54,7 +43,7 @@ for (const line of rawLines) {
 }
 const records = [...byStart.values()].sort((a, b) => a.startSample - b.startSample)
 for (const rec of records) {
-  // Re-normalise from rawText so fixes to normalizeAsrText apply without re-transcribing.
+
   const source = typeof rec.rawText === 'string' && rec.rawText.trim() ? rec.rawText : String(rec.text || '')
   const normalized = normalizeAsrText(source, lang)
   rec.norm = normalized
@@ -63,7 +52,6 @@ for (const rec of records) {
 const withText = records.filter(r => r.seg.length > 0)
 const emptyRecords = records.length - withText.length
 
-// ---------- stats ----------
 const charLen = s => Array.from(s).length
 const allLines = withText.flatMap(r => r.seg)
 const lineLens = allLines.map(charLen).sort((a, b) => a - b)
@@ -85,7 +73,6 @@ const hist = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }
 for (const n of linesPerUtt) hist[Math.min(5, n)] = (hist[Math.min(5, n)] || 0) + 1
 const splitUtts = linesPerUtt.filter(n => n >= 2).length
 
-// invariant: content preserved (ignore whitespace) and exact single-space join
 let contentOk = 0
 let exactOk = 0
 let startPunct = 0
@@ -116,7 +103,7 @@ for (const rec of withText) {
     }
   }
   if (isSpaceLang && rec.seg.length > 1) {
-    // Map each segment back onto the utterance text to verify cuts only land on spaces / after punctuation.
+
     let cursor = 0
     for (let i = 0; i < rec.seg.length; i++) {
       const s = rec.seg[i]
@@ -138,7 +125,6 @@ for (const rec of withText) {
   }
 }
 
-// Korean re-attachment stats (raw chunk join before normalize vs normalized text)
 let normChanged = 0
 let rawTokens = 0
 let normTokens = 0
@@ -159,10 +145,8 @@ if (lang === 'ko') {
   }
 }
 
-// longest-line excerpts
 const longestLines = [...allLines].sort((a, b) => charLen(b) - charLen(a)).slice(0, 5)
 
-// before/after samples: longest utterance texts
 const samples = [...withText].sort((a, b) => charLen(b.norm) - charLen(a.norm)).slice(0, topN)
 
 function boundaryReason(cur, next) {
@@ -180,7 +164,6 @@ function boundaryReason(cur, next) {
   return '超软上限切分'
 }
 
-// ---------- transcript.srt ----------
 function srtTime(ms) {
   const h = Math.floor(ms / 3600000)
   const m = Math.floor((ms % 3600000) / 60000)
@@ -215,12 +198,11 @@ for (const rec of withText) {
 await writeFile(join(outDir, 'transcript.srt'), srtBlocks.join('\r\n'), 'utf8')
 await writeFile(join(outDir, 'transcript.txt'), txtBlocks.join('\n\n') + '\n', 'utf8')
 
-// ---------- segmentation-report.md ----------
 const md = []
 const totalAudioSec = Number(meta.audioSec || 0)
 const speechSec = Number(meta.speechSec || 0)
 const coverage = totalAudioSec > 0 ? (speechSec / totalAudioSec) * 100 : 0
-// Script mix of a mixed-language video (e.g. Korean commentary + Chinese programme clips).
+
 const scriptChars = { hangul: 0, han: 0, kana: 0, latin: 0 }
 let hanUtts = 0
 let hangulUtts = 0

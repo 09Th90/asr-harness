@@ -59,7 +59,7 @@ export class AudioPlayer {
     }
     this.onPlaybackChange?.(true)
     audio.play().catch(() => {
-      // Autoplay might be blocked before user gesture; try next or clear
+
       if (this.current === audio) {
         this.current = null
         this.currentUrl = null
@@ -114,7 +114,6 @@ export class AudioPlayer {
       osc.stop(ctx.currentTime + 0.36)
       osc.onended = () => void ctx.close().catch(() => undefined)
     } catch {
-      // audio context unavailable; ignore chime failure
     }
   }
 }

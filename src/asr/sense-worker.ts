@@ -1,7 +1,4 @@
-/**
- * SenseVoice offline final-decode worker thread (pattern from dsh-voice-mode sense-worker.ts, MIT).
- * Keeps synchronous WASM decode off the ASR child process's IPC loop.
- */
+
 import { parentPort, workerData } from 'node:worker_threads'
 import sherpa_onnx from 'sherpa-onnx'
 

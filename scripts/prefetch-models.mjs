@@ -1,39 +1,48 @@
 #!/usr/bin/env node
-/**
- * Pre-download local ASR models with fixed SHA256 verification and mirror fallback.
- * Usage:
- *   node scripts/prefetch-models.mjs                 # zh streaming + Silero VAD (default)
- *   node scripts/prefetch-models.mjs --mirror        # prefer hf-mirror.com
- *   node scripts/prefetch-models.mjs --sense         # also download SenseVoice (final punctuation/ITN)
- *   node scripts/prefetch-models.mjs --en            # also download English Kroko streaming model
- */
 import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const cacheDir = join(root, 'models')
-const args = new Set(process.argv.slice(2))
+const argv = process.argv.slice(2)
+const args = new Set(argv)
 const mirror = args.has('--mirror')
+const mod = await import('../dist/scripts/models.mjs')
 
-const mod = await import('../dist/scripts/model-download.mjs')
-const keys = ['zh', 'vad']
-if (args.has('--sense') || args.has('--all')) keys.push('sense')
-if (args.has('--en') || args.has('--all')) keys.push('en')
+const keys = []
+if (args.has('--all')) {
+  keys.push('zh', 'en', 'vad', 'sense', 'whisper-base', 'vits', 'kokoro-int8')
+} else {
+  if (!argv.some(a => a.startsWith('--') && a !== '--mirror')) keys.push('zh', 'vad')
+  if (args.has('--sense')) keys.push('sense')
+  if (args.has('--en')) keys.push('en')
+  if (args.has('--vits')) keys.push('vits')
+  if (args.has('--kokoro')) keys.push(args.has('--fp32') ? 'kokoro-fp32' : 'kokoro-int8')
+  if (args.has('--whisper')) {
+    const idx = argv.indexOf('--whisper')
+    const model = argv[idx + 1] && !argv[idx + 1].startsWith('--') ? argv[idx + 1] : 'base'
+    keys.push(`whisper-${model}`)
+  }
+}
 
+const uniqueKeys = [...new Set(keys)]
 console.log(`Model cache directory: ${cacheDir}`)
-console.log(`Preferred host: ${mirror ? mod.HOST_FALLBACK : mod.HOST_PRIMARY} (automatic fallback enabled)`)
+console.log(`Preferred host: ${mirror ? mod.HOST_FALLBACK : mod.HOST_PRIMARY}`)
 
-let lastPct = -10
-for (const key of keys) {
+for (const key of uniqueKeys) {
+  if (!(key in mod.MODEL_SPECS)) {
+    console.error(`Unknown model key: ${key}`)
+    process.exit(2)
+  }
   console.log(`\n[${key}] Ensuring model...`)
-  lastPct = -10
+  let lastPct = -10
   const paths = await mod.ensureModel(key, {
     cacheDir,
     preferredHost: mirror ? mod.HOST_FALLBACK : mod.HOST_PRIMARY,
     onProgress: ({ file, percent, receivedBytes, totalBytes }) => {
       if (percent >= lastPct + 10 || percent === 100) {
         lastPct = percent
-        const mb = (n) => (n / 1024 / 1024).toFixed(1)
+        const mb = n => (n / 1024 / 1024).toFixed(1)
         console.log(`  ${file}: ${percent.toFixed(1)}% (${mb(receivedBytes)} / ${totalBytes ? mb(totalBytes) : '?'} MB)`)
       }
     },

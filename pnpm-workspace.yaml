@@ -1,3 +1,7 @@
 packages:
   - .
-onlyBuiltDependencies: []
+allowBuilds:
+  '@fugood/whisper.node': true
+  esbuild: true
+  ffmpeg-static: true
+  msedge-tts: true

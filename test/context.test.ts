@@ -13,7 +13,7 @@ function assertNoOrphanToolMessages(messages: readonly ChatMessage[]): void {
       expect(knownToolIds.has(String(m.tool_call_id))).toBe(true)
     }
   }
-  // Every assistant tool_call must have a matching tool response before next user message.
+
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]
     if (m.role === 'assistant' && m.tool_calls?.length) {
@@ -49,7 +49,7 @@ describe('compactHistory', () => {
     expect(out.droppedTurns).toBeGreaterThan(0)
     expect(out.messages[0].role).toBe('system')
     assertNoOrphanToolMessages(out.messages)
-    // Latest user intent must be preserved verbatim in the kept tail.
+
     expect(out.messages.some(m => m.role === 'user' && m.content?.startsWith('第 14 轮用户问题'))).toBe(true)
   })
 

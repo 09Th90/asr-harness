@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest'
-import { splitSentences, sanitizeForSpeech, SentenceSegmenter, cleanForSynthesis } from '../src/tts/segmenter.js'
+import { splitSentences, sanitizeForSpeech, SentenceSegmenter, cleanForSynthesis, splitEmotionBreaks } from '../src/tts/queue.js'
+import { resolveTtsOpenAiPreset, vitsSid, kokoroSid } from '../src/tts/engines.js'
 import { TtsQueue } from '../src/tts/queue.js'
-import type { TtsEngine } from '../src/tts/types.js'
+import type { TtsEngine } from '../src/tts/queue.js'
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
 
@@ -27,6 +28,26 @@ describe('TTS sentence segmentation and speech cleanup', () => {
     expect(clean).not.toContain('**')
     expect(clean).toContain('重点')
     expect(cleanForSynthesis('<laugh>你好</laugh>')).toBe('你好')
+    expect(sanitizeForSpeech('你好<break time="500ms"/>世界')).toContain('<break')
+  })
+
+  it('splits break tags into timed pause pieces and resolves voice catalogs', () => {
+    expect(splitEmotionBreaks('你好<break time="500ms"/>世界<break time="1s">结尾')).toEqual([
+      { text: '你好', pauseAfterMs: 500 },
+      { text: '世界', pauseAfterMs: 1000 },
+      { text: '结尾', pauseAfterMs: 0 },
+    ])
+    expect(splitEmotionBreaks('前<break 200ms>后')).toEqual([
+      { text: '前', pauseAfterMs: 200 },
+      { text: '后', pauseAfterMs: 0 },
+    ])
+    expect(vitsSid('gunian')).toBe(1)
+    expect(vitsSid('unknown')).toBe(0)
+    expect(kokoroSid('zf_xiaoxiao')).toBe(50)
+    expect(kokoroSid('62')).toBe(62)
+    expect(kokoroSid('999')).toBe(0)
+    expect(resolveTtsOpenAiPreset('siliconflow')?.requiresKey).toBe(true)
+    expect(resolveTtsOpenAiPreset('selfhosted-vllm')?.baseUrl).toContain('127.0.0.1')
   })
 })
 
@@ -51,8 +72,8 @@ describe('TtsQueue epoch interruption', () => {
     queue.beginTurn('turn-1')
     queue.enqueue('第一句会被取消')
     queue.enqueue('第二句不该再合成')
-    await sleep(10) // first sentence is in-flight (40ms)
-    queue.beginTurn('turn-2') // bumps epoch + calls cancel
+    await sleep(10)
+    queue.beginTurn('turn-2')
     queue.enqueue('新一轮的回答')
     queue.finishTurn('turn-2')
     await queue.whenIdle('turn-2')

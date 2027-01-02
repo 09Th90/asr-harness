@@ -11,7 +11,7 @@ export interface ToolDef {
   name: string
   description: string
   schema: z.ZodTypeAny
-  /** Returns a reason string if this specific call requires human confirmation; null otherwise. */
+
   confirmReason?: (args: Record<string, unknown>) => string | null
   run: (args: Record<string, unknown>, ctx: ToolContext) => Promise<string>
 }
@@ -20,7 +20,6 @@ function defOf(schema: z.ZodTypeAny): Record<string, unknown> & { innerType?: z.
   return schema._def as unknown as Record<string, unknown> & { innerType?: z.ZodTypeAny }
 }
 
-/** Convert a small subset of Zod schemas to JSON Schema for OpenAI tools. */
 export function zodToJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
   const def = defOf(schema)
   const typeName = (def.typeName as string) || schema.constructor?.name || ''
@@ -33,7 +32,7 @@ export function zodToJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
     const required: string[] = []
     for (const [key, value] of Object.entries(shape)) {
       properties[key] = zodToJsonSchema(value)
-      // Optional or default fields are not required.
+
       let inner: z.ZodTypeAny = value
       const t = (inner._def as { typeName?: string }).typeName
       if (t !== 'ZodOptional' && t !== 'ZodDefault') required.push(key)

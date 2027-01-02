@@ -1,21 +1,5 @@
 #!/usr/bin/env node
-/**
- * Offline whole-video transcription with the local SenseVoice model (no cloud ASR / LLM).
- *
- * Pipeline:
- *   ffmpeg decode -> 16 kHz mono f32 PCM
- *   -> Silero VAD (same sherpa-onnx vad model/params as local-child.ts) cuts speech utterances
- *   -> each utterance split into pause-aligned <=8s chunks (splitPcmAtPauses), decoded in
- *      parallel by N dist/asr/sense-worker.mjs worker threads (explicit language, ITN on)
- *   -> normalizeAsrText + splitAsrSentences -> one JSON record per utterance (utterances.jsonl)
- *
- * Resume: every finished utterance is appended to utterances.jsonl; re-run with --resume to skip.
- * Deliverables (SRT / TXT / segmentation report) are produced by scripts/report-segmentation.mjs.
- *
- * Usage:
- *   node scripts/transcribe-video.mjs --video <path> [--lang ko] [--out-dir <dir>]
- *        [--limit-seconds N] [--workers 4] [--resume] [--silence-gap 0.8] [--max-utterance 28]
- */
+
 import { spawn } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
 import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
@@ -24,9 +8,9 @@ import { join, resolve, dirname, basename, extname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import sherpa_onnx from 'sherpa-onnx'
-import { splitPcmAtPauses } from '../dist/asr/chunks.mjs'
+import { splitPcmAtPauses } from '../dist/asr/audio.mjs'
 import { normalizeAsrText, splitAsrSentences } from '../dist/asr/sentences.mjs'
-import * as modelDownload from '../dist/scripts/model-download.mjs'
+import * as modelDownload from '../dist/scripts/models.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SAMPLE_RATE = 16_000
@@ -59,11 +43,10 @@ const workerPath = join(root, 'dist', 'asr', 'sense-worker.mjs')
 const cacheDir = join(root, 'models')
 
 function findFfmpeg() {
-  return existsSync('D:\\ffmpeg\\bin\\ffmpeg.exe') ? 'D:\\ffmpeg\\bin\\ffmpeg.exe' : 'ffmpeg'
+  return modelDownload.ffmpegPath()
 }
 const joiner = lang === 'en' || lang === 'ko' ? ' ' : ''
 
-// ---------- 1) decode audio ----------
 function extractPcm(videoPath, limit) {
   return new Promise((resolveP, rejectP) => {
     const args = ['-hide_banner', '-loglevel', 'error', '-i', videoPath]
@@ -96,7 +79,6 @@ function extractPcm(videoPath, limit) {
   })
 }
 
-// ---------- 2) VAD speech utterance segmentation ----------
 function segmentSpeech(pcm, vadModel, opts) {
   const vad = sherpa_onnx.createVad({
     sileroVad: {
@@ -154,7 +136,7 @@ function segmentSpeech(pcm, vadModel, opts) {
     if (end - start >= Math.round(0.15 * SAMPLE_RATE)) clamped.push({ start, end })
   }
   clamped.sort((a, b) => a.start - b.start)
-  // merge accidental overlaps or sub-150ms gaps
+
   const merged = []
   for (const s of clamped) {
     const prev = merged[merged.length - 1]
@@ -167,7 +149,6 @@ function segmentSpeech(pcm, vadModel, opts) {
   return merged
 }
 
-// ---------- 3) SenseVoice worker pool ----------
 class SensePool {
   constructor(wp, workerData, size) {
     this.wp = wp
@@ -207,7 +188,7 @@ class SensePool {
         cur.resolve(String(msg.text || ''))
         this.#pump()
       } else {
-        // A WASM trap can poison the worker recognizer: recycle the worker thread.
+
         this.#failSlot(slot, new Error(msg.error || 'SenseVoice decode failed'))
       }
     })
@@ -284,7 +265,6 @@ async function decodeRetry(pool, samples, attempts = 3) {
   throw lastErr
 }
 
-// ---------- 4) main ----------
 async function main() {
   await mkdir(outDir, { recursive: true })
   const metaPath = join(outDir, 'meta.json')

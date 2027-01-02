@@ -4,7 +4,7 @@ import { ToolCallAccumulator, parseToolArguments, streamChatCompletion } from '.
 describe('ToolCallAccumulator', () => {
   it('assembles parallel tool calls across interleaved and split chunks in index order', () => {
     const acc = new ToolCallAccumulator()
-    // index 1 arrives before index 0; names and args split across chunks.
+
     acc.addDeltas([
       { index: 1, id: 'call_b', type: 'function', function: { name: 'read_', arguments: '{"pa' } },
     ])
@@ -68,7 +68,7 @@ describe('streamChatCompletion SSE parsing', () => {
     ]
     const fullStr = raw.join('')
     const bytes = new TextEncoder().encode(fullStr)
-    // Pick offsets inside multi-byte characters and inside JSON lines.
+
     const split = [0, 11, 25, 46, 73, 91, bytes.byteLength]
     const fetchMock = async () => sseResponse([fullStr], split)
     const deltas: string[] = []

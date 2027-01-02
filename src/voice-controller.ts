@@ -1,11 +1,10 @@
-import type { ConfigManager } from './config.js'
+import { join } from 'node:path'
+import { errorMessageOf, redactSecrets, type ConfigManager } from './config.js'
 import { AgentSessionRunner } from './agent/loop.js'
 import { streamChatCompletion } from './agent/llm-client.js'
 import { AsrService, type AsrFinalResult, type MicMode } from './asr/service.js'
 import { joinVoiceText, normalizeLanguageTag, splitAsrSentences } from './asr/sentences.js'
 import { TtsService } from './tts/service.js'
-import { errorMessageOf } from './errors.js'
-import { redactSecrets } from './redact.js'
 
 export interface VoiceControllerHooks {
   broadcast: (message: Record<string, unknown>) => void
@@ -18,13 +17,6 @@ interface ActiveTurnInfo {
   turnId: string
 }
 
-/**
- * Conversation orchestrator. It wires three independent subsystems together:
- *   - AsrService: mic → transcript (never touches TTS/agent)
- *   - TtsService: text → speech audio (never touches ASR/agent)
- *   - AgentSessionRunner: LLM/tool loop
- * Auto-submit, auto-read-aloud and explicit user stop commands are policy implemented here.
- */
 export class VoiceController {
   readonly asr: AsrService
   readonly tts: TtsService
@@ -81,6 +73,8 @@ export class VoiceController {
 
     this.tts = new TtsService({
       getConfig: () => this.config.get().tts,
+      modelCacheDir: join(projectDir, 'models'),
+      modelHost: () => this.config.get().asr.modelHost,
       events: {
         onAudio: (frame) => {
           this.hooks.broadcast({
@@ -115,7 +109,11 @@ export class VoiceController {
 
   private knownSecrets(): string[] {
     const cfg = this.config.get()
-    return [cfg.llm.apiKey, cfg.asr.openaiApiKey, cfg.asr.dashscopeApiKey, cfg.asr.mimoApiKey, cfg.tts.openaiApiKey, cfg.polish.apiKey].filter(Boolean)
+    return [
+      cfg.llm.apiKey, cfg.asr.openaiApiKey, cfg.asr.dashscopeApiKey, cfg.asr.mimoApiKey,
+      cfg.asr.deepgramApiKey, cfg.asr.tencentSecretId, cfg.asr.tencentSecretKey, cfg.asr.volcengineApiKey,
+      cfg.tts.openaiApiKey, cfg.tts.mimoApiKey, cfg.polish.apiKey,
+    ].filter(Boolean)
   }
 
   private broadcastState(): void {
@@ -128,9 +126,9 @@ export class VoiceController {
     })
   }
 
-  // ── ASR (mic) controls: independent from TTS/agent ──────────────────────────
 
-  /** Handle start_listening from browser. ownerId identifies the WebSocket connection. */
+
+
   async startListening(ownerId: symbol, mode?: MicMode): Promise<void> {
     await this.asr.startListening(ownerId, mode)
   }
@@ -143,12 +141,16 @@ export class VoiceController {
     this.asr.handleAudio(ownerId, pcmBytes)
   }
 
+  handleExternalText(text: string, isFinal: boolean): void {
+    this.asr.handleExternalText(text, isFinal)
+  }
+
   async cancelUtterance(): Promise<void> {
     this.clearAutoSubmitTimer(true)
     await this.asr.cancelUtterance()
   }
 
-  /** Legacy barge-in entry: starts a fresh ASR utterance with pre-roll; never stops TTS/agent. */
+
   handleBargeIn(ownerId: symbol, preRollBase64?: string): void {
     this.clearAutoSubmitTimer(true)
     let preRoll: Float32Array | undefined
@@ -168,14 +170,14 @@ export class VoiceController {
     this.hooks.broadcast({ type: 'barge_in_ack' })
   }
 
-  // ── TTS controls: independent from ASR/agent ───────────────────────────────
 
-  /** Stop speech synthesis/playback only; ASR listening and the agent turn are untouched. */
+
+
   stopTts(): void {
     this.tts.cancel('manual')
   }
 
-  // ── Conversation policy: ASR final → auto submit → agent → read aloud ──────
+
 
   private handleSpeechActivity(): void {
     if (this.autoSubmitTimer) {
@@ -233,9 +235,9 @@ export class VoiceController {
     if (text) void this.runAgentTurn(text)
   }
 
-  // ── Agent turn controls ─────────────────────────────────────────────────────
 
-  /** Stop the active agent turn and its speech; ASR listening is untouched. */
+
+
   stopCurrentTurn(): void {
     this.clearAutoSubmitTimer(true)
     if (this.runner.isRunning) this.runner.interrupt()
@@ -259,7 +261,7 @@ export class VoiceController {
     if (!cleanText) return Promise.resolve()
     const inputSegments = splitAsrSentences(cleanText, normalizeLanguageTag(this.config.get().asr.localLanguage))
 
-    // Serialize turns through a chain so interrupted turn's cleanup completes before the next starts.
+
     const runNext = this.turnChain.then(async () => {
       if (this.runner.isRunning) this.runner.interrupt()
       const turnId = `turn-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
@@ -312,10 +314,12 @@ export class VoiceController {
     return runNext
   }
 
-  // ── Settings helpers ────────────────────────────────────────────────────────
+
 
   async prepareLocalModels(): Promise<{ started: boolean }> {
-    return this.asr.prepareLocalModels()
+    const started = await this.asr.prepareLocalModels()
+    void this.tts.prepareModels().catch(() => undefined)
+    return started
   }
 
   async modelStatus(): Promise<Record<string, { ready: boolean; bytes: number }>> {

@@ -1,13 +1,16 @@
 import { describe, it, expect } from 'vitest'
-import { transcribeOpenAICompatible } from '../src/asr/openai-compat.js'
-import { transcribeDashScopeAsr, dashscopeRequestBody, extractDashScopeTranscript, defaultDashScopeEndpoint } from '../src/asr/dashscope.js'
-import { transcribeMimoAsr, mimoEndpoint, mimoRequestBody, extractMimoTranscript } from '../src/asr/mimo.js'
-import { applyReplacements, compileReplacementPattern } from '../src/asr/replacements.js'
+import { transcribeOpenAICompatible } from '../src/asr/providers.js'
+import { transcribeDashScopeAsr, dashscopeRequestBody, extractDashScopeTranscript, defaultDashScopeEndpoint } from '../src/asr/providers.js'
+import { transcribeMimoAsr, mimoEndpoint, mimoRequestBody, extractMimoTranscript } from '../src/asr/providers.js'
+import { transcribeDeepgramAsr, deepgramListenUrl, extractDeepgramTranscript } from '../src/asr/providers.js'
+import { transcribeTencentCloudRecording, tencentApi3Signature, tencentRecordingRequestBody } from '../src/asr/providers.js'
+import { transcribeVolcengineRecording, volcengineAuthHeaders, volcengineRecordingRequestBody } from '../src/asr/providers.js'
+import { applyReplacements, compileReplacementPattern } from '../src/config.js'
 import { parseReplacementText } from '../src/config.js'
-import { cleanChildEnv } from '../src/asr/local-client.js'
-import { isFatalWasmError } from '../src/asr/local-protocol.js'
-import { redirectHostAllowed, validateModelHost } from '../src/asr/model-download.js'
-import { encodeWavPcm16 } from '../src/asr/wav.js'
+import { cleanChildEnv } from '../src/asr/local.js'
+import { isFatalWasmError } from '../src/asr/local.js'
+import { redirectHostAllowed, validateModelHost } from '../src/models.js'
+import { encodeWavPcm16 } from '../src/asr/audio.js'
 
 const wav = encodeWavPcm16(new Float32Array(1600).fill(0.01), 16000)
 const signal = new AbortController().signal
@@ -36,7 +39,7 @@ describe('cloud ASR adapters with mocked fetch', () => {
     expect(seenForm!.get('language')).toBe('zh')
     expect(seenForm!.get('file')).toBeInstanceOf(Blob)
 
-    // Key on plain HTTP endpoint must be rejected to prevent key leakage.
+
     await expect(transcribeOpenAICompatible({
       audio: wav, mimeType: 'audio/wav', language: 'auto',
       endpoint: 'http://insecure.example.com/asr', model: 'm', credential: 'sk-test', signal, fetchImpl: fetchOk,
@@ -90,6 +93,89 @@ describe('cloud ASR adapters with mocked fetch', () => {
     expect(text).toBe('小米识别成功')
     expect(() => extractMimoTranscript({ error: { message: 'denied' } })).toThrow('denied')
   })
+
+  it('Deepgram listen URL, token auth and transcript/error parsing', async () => {
+    const autoUrl = deepgramListenUrl({ model: 'nova-3', language: 'auto' })
+    expect(autoUrl).toContain('detect_language=true')
+    expect(autoUrl).not.toContain('&language=')
+    expect(deepgramListenUrl({ language: 'ja' })).toContain('language=ja')
+    expect(() => deepgramListenUrl({ endpoint: 'http://api.deepgram.com/v1/listen' })).toThrow(/HTTPS/)
+
+    let seenAuth = ''
+    const fetchOk = (async (_url: string, init: RequestInit) => {
+      seenAuth = String((init.headers as Record<string, string>).Authorization)
+      return new Response(JSON.stringify({
+        results: { channels: [{ alternatives: [{ transcript: 'Deepgram text' }] }] },
+      }), { status: 200 })
+    }) as unknown as typeof fetch
+    const text = await transcribeDeepgramAsr({
+      audio: wav, mimeType: 'audio/wav', language: 'en',
+      endpoint: 'https://api.deepgram.com/v1/listen', model: 'nova-3', credential: 'dg-key', signal, fetchImpl: fetchOk,
+    })
+    expect(text).toBe('Deepgram text')
+    expect(seenAuth).toBe('Token dg-key')
+    expect(extractDeepgramTranscript({})).toBe('')
+
+    const fetchErr = (async () => new Response(JSON.stringify({ err_msg: 'bad token' }), { status: 401 })) as unknown as typeof fetch
+    await expect(transcribeDeepgramAsr({
+      audio: wav, mimeType: 'audio/wav', language: 'en',
+      endpoint: 'https://api.deepgram.com/v1/listen', model: 'nova-3', credential: 'bad', signal, fetchImpl: fetchErr,
+    })).rejects.toThrow(/bad token/)
+  })
+
+  it('Tencent Cloud recording request, TC3 signature and polling flow', async () => {
+    const body = tencentRecordingRequestBody(wav, '16k_zh') as { EngineModelType: string; DataLen: number }
+    expect(body.EngineModelType).toBe('16k_zh')
+    expect(body.DataLen).toBe(wav.byteLength)
+    const sig = tencentApi3Signature({ body: '{}', secretId: 'AKIDtest', secretKey: 'secret', timestamp: 1700000000 })
+    expect(sig).toMatch(/^TC3-HMAC-SHA256 Credential=AKIDtest\/2023-11-14\/asr\/tc3_request/)
+    expect(sig).toContain('SignedHeaders=content-type;host')
+
+    const actions: string[] = []
+    let call = 0
+    const fetchMock = (async (_url: string, init: RequestInit) => {
+      const headers = init.headers as Record<string, string>
+      actions.push(headers['X-TC-Action'])
+      call += 1
+      if (call === 1) return new Response(JSON.stringify({ Response: { Data: { TaskId: 42 } } }), { status: 200 })
+      return new Response(JSON.stringify({
+        Response: { Data: { Status: 2, ResultDetail: [{ FinalSentence: '腾讯' }, { FinalSentence: '识别' }] } },
+      }), { status: 200 })
+    }) as unknown as typeof fetch
+    const text = await transcribeTencentCloudRecording({
+      audio: wav, engineType: '16k_zh', appId: 'app', secretId: 'AKIDtest', secretKey: 'secret', signal, fetchImpl: fetchMock,
+    })
+    expect(text).toBe('腾讯识别')
+    expect(actions).toEqual(['CreateRecTask', 'DescribeTaskStatus'])
+
+    await expect(transcribeTencentCloudRecording({
+      audio: wav, engineType: '16k_zh', appId: '', secretId: '', secretKey: '', signal, fetchImpl: fetchMock,
+    })).rejects.toThrow(/AppId/)
+  })
+
+  it('Volcengine recording submit/query headers and result parsing', async () => {
+    const rb = volcengineRecordingRequestBody(wav, 'ja') as { audio: { language?: string }; request: { result_type: string } }
+    expect(rb.audio.language).toBe('ja')
+    expect(rb.request.result_type).toBe('full')
+    const headers = volcengineAuthHeaders('vk', 'res-id', 'req-1')
+    expect(headers['X-Api-Key']).toBe('vk')
+    expect(headers['X-Api-Resource-Id']).toBe('res-id')
+
+    let call = 0
+    const fetchMock = (async () => {
+      call += 1
+      if (call === 1) return new Response('', { status: 200, headers: { 'X-Api-Status-Code': '20000000' } })
+      return new Response(JSON.stringify({ result: { text: '火山识别' } }), { status: 200, headers: { 'X-Api-Status-Code': '20000000' } })
+    }) as unknown as typeof fetch
+    const text = await transcribeVolcengineRecording({
+      audio: wav, language: 'zh', resourceId: 'volc.seedasr.auc', credential: 'vk', signal, fetchImpl: fetchMock,
+    })
+    expect(text).toBe('火山识别')
+    expect(call).toBe(2)
+    await expect(transcribeVolcengineRecording({
+      audio: wav, language: 'zh', resourceId: 'r', credential: '', signal, fetchImpl: fetchMock,
+    })).rejects.toThrow(/API key/)
+  })
 })
 
 describe('ASR replacement dictionary & child env hygiene', () => {
@@ -97,9 +183,9 @@ describe('ASR replacement dictionary & child env hygiene', () => {
     const rules = parseReplacementText('warframe | 沃夫雷姆 => Warframe\n# 注释行跳过\nphigros => Phigros')
     const out = applyReplacements('I played warframe and WAR FRAME, plus phigros, not warframes.', rules)
     expect(out).toContain('I played Warframe')
-    expect(out).toContain('Warframe') // WAR FRAME merged by optional space
+    expect(out).toContain('Warframe')
     expect(out).toContain('Phigros')
-    expect(out).toContain('warframes') // \b boundary keeps plural untouched
+    expect(out).toContain('warframes')
     expect(compileReplacementPattern('')).toBeNull()
   })
 

@@ -1,22 +1,54 @@
-/**
- * Parent-side client for the isolated ASR child process.
- * Process supervision pattern adapted from dsh-voice-mode asr-child-client.ts (MIT):
- * id-matched replies, timeouts reject pending and kill the child, env whitelist.
- */
 import { fork, type ChildProcess } from 'node:child_process'
-import { AppError } from '../errors.js'
-import type {
-  LocalChildInitConfig,
-  LocalChildOutbound,
-  LocalChildRequest,
-  LocalFinalResult,
-  LocalPartialEvent,
-} from './local-protocol.js'
+import { AppError } from '../config.js'
+import type { AsrLanguage } from './sentences.js'
 
-interface PendingCall {
-  resolve: (data: unknown) => void
-  reject: (err: Error) => void
-  timer: NodeJS.Timeout
+export interface LocalChildInitConfig {
+  encoder: string
+  decoder: string
+  joiner: string
+  tokens: string
+  vadModel: string
+  language: AsrLanguage
+  streamingEnabled: boolean
+  senseLanguage: AsrLanguage
+  finalizePadSec: number
+  silenceMs: number
+  useSenseVoice: boolean
+  senseITN: boolean
+  senseModel?: string
+  senseTokens?: string
+  senseWorkerPath: string
+}
+
+export type LocalChildRequest =
+  | { kind: 'init'; id: number; config: LocalChildInitConfig }
+  | { kind: 'feed'; id: number; streamId: string; pcmBase64: string }
+  | { kind: 'final'; id: number; streamId: string }
+  | { kind: 'reset'; id: number; streamId: string }
+  | { kind: 'shutdown'; id: number }
+
+export type LocalChildOutbound =
+  | { kind: 'reply'; id: number; ok: true; data?: unknown }
+  | { kind: 'reply'; id: number; ok: false; errorCode: string; errorMessage: string }
+  | { kind: 'partial'; streamId: string; text: string; speaking: boolean; silenceMs: number }
+
+export interface LocalPartialEvent {
+  text: string
+  speaking: boolean
+  silenceMs: number
+}
+
+export interface LocalFinalResult {
+  text: string
+  refinedBySenseVoice: boolean
+  durationMs: number
+}
+
+export function isFatalWasmError(message: string): boolean {
+  return (
+    /memory access out of bounds|out of bounds|unreachable|null function|table index|Aborted|out of memory|RuntimeError/i.test(message) ||
+    /^\d+$/.test(message.trim())
+  )
 }
 
 export function cleanChildEnv(): NodeJS.ProcessEnv {
@@ -30,6 +62,12 @@ export function cleanChildEnv(): NodeJS.ProcessEnv {
     if (process.env[key] !== undefined) out[key] = process.env[key]
   }
   return out
+}
+
+interface PendingCall {
+  resolve: (data: unknown) => void
+  reject: (err: Error) => void
+  timer: NodeJS.Timeout
 }
 
 export interface LocalAsrClientOptions {
@@ -63,7 +101,6 @@ export class LocalAsrClient {
     if (this.closed) throw new AppError('asr_client_closed', 'Local ASR client is closed')
     if (this.isRunning && this.currentConfig && sameConfig(this.currentConfig, config)) return
     if (this.initPromise) {
-      // If language/model path changed while starting, restart with newest config after current init.
       await this.initPromise.catch(() => undefined)
       if (this.currentConfig && sameConfig(this.currentConfig, config) && this.isRunning) return
     }
@@ -77,9 +114,7 @@ export class LocalAsrClient {
   }
 
   private async bootAndInit(config: LocalChildInitConfig): Promise<void> {
-    if (this.child) {
-      await this.terminateChild(false)
-    }
+    if (this.child) await this.terminateChild(false)
     const child = fork(this.childPath, [], {
       execPath: process.execPath,
       env: cleanChildEnv(),
@@ -87,7 +122,6 @@ export class LocalAsrClient {
     })
     this.child = child
     child.stderr?.on('data', (chunk) => {
-      // Native stderr is suppressed by default (WASM init floods it); set ASR_DEBUG_CHILD_STDERR=1 to see it.
       if (process.env.ASR_DEBUG_CHILD_STDERR) process.stderr.write(`[asr-child] ${String(chunk)}`)
     })
     child.on('message', (msg: LocalChildOutbound) => this.handleMessage(msg))
@@ -174,8 +208,6 @@ export class LocalAsrClient {
         return
       }
       const err = new AppError(msg.errorCode, msg.errorMessage)
-      // Fatal WASM trap: the child's sherpa-onnx heap is poisoned for every later call.
-      // Reject this call, kill the child and let the owner rebuild a fresh process.
       if (msg.errorCode === 'asr_child_fatal') {
         p.reject(err)
         this.restartAfterFatal(msg.errorMessage)

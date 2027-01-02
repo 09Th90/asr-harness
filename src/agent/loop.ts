@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { AppConfig } from '../config.js'
-import { AppError, errorMessageOf } from '../errors.js'
+import { AppError, errorMessageOf } from '../config.js'
 import { compactHistory, groupTurns } from './context.js'
 import { parseToolArguments, streamChatCompletion } from './llm-client.js'
 import { buildSystemPrompt } from './prompts.js'
@@ -23,7 +23,7 @@ export interface AgentRunCallbacks {
   onStepBoundary?: (info: { step: number }) => void
   onToolStart?: (info: { callId: string; name: string; argsPreview: Record<string, unknown> }) => void
   onToolEnd?: (info: { callId: string; name: string; ok: boolean; outputPreview: string; durationMs: number }) => void
-  /** Notification hook to show the confirmation dialog in the UI. Loop resolves via respondConfirm(). */
+
   onConfirmRequired?: (req: ConfirmRequest) => void | Promise<void>
   onConfirmResolved?: (callId: string, approved: boolean) => void
 }

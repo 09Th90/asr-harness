@@ -1,6 +1,5 @@
 import type { ChatMessage } from './types.js'
 
-/** Rough token estimate: CJK characters ~1.2 tokens, ASCII/other ~0.3 tokens. */
 export function estimateTextTokens(text: string): number {
   let cjk = 0
   let other = 0
@@ -23,7 +22,6 @@ export function estimateMessagesTokens(messages: readonly ChatMessage[]): number
   return sum
 }
 
-/** Group contiguous non-system messages into turns starting at each user message. */
 export function groupTurns(nonSystem: readonly ChatMessage[]): ChatMessage[][] {
   const groups: ChatMessage[][] = []
   let cur: ChatMessage[] = []
@@ -39,11 +37,6 @@ export function groupTurns(nonSystem: readonly ChatMessage[]): ChatMessage[][] {
   return groups
 }
 
-/**
- * Keep the system prompt and newest turns within token budget. Older turns are
- * replaced by a single synthetic user/assistant summary pair so no orphaned tool
- * messages or unpaired assistant tool_calls ever remain in the history.
- */
 export function compactHistory(messages: readonly ChatMessage[], budgetTokens: number): { messages: ChatMessage[]; compacted: boolean; droppedTurns: number } {
   if (estimateMessagesTokens(messages) <= budgetTokens) {
     return { messages: messages.map(m => ({ ...m })), compacted: false, droppedTurns: 0 }
@@ -54,7 +47,7 @@ export function compactHistory(messages: readonly ChatMessage[], budgetTokens: n
   const systemTokens = estimateMessagesTokens(system)
   const perTurn = groups.map(g => estimateMessagesTokens(g))
 
-  // Keep newest turns while they fit inside ~75% of budget, always keeping at least the latest turn.
+
   const target = Math.max(1000, Math.floor((budgetTokens - systemTokens) * 0.85))
   const kept: ChatMessage[][] = []
   let keptTokens = 0
@@ -68,7 +61,7 @@ export function compactHistory(messages: readonly ChatMessage[], budgetTokens: n
   const dropped = groups.slice(0, droppedCount)
   const flat = kept.flat()
   if (droppedCount === 0) {
-    // Single turn larger than budget: truncate oldest oversized tool outputs inside it.
+
     const trimmed = trimToolOutputs(flat, Math.max(1000, budgetTokens - systemTokens))
     return { messages: [...system, ...trimmed], compacted: true, droppedTurns: 0 }
   }

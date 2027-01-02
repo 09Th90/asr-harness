@@ -5,7 +5,6 @@ chcp 65001 >nul
 
 set "NODE_DIR=%LOCALAPPDATA%\nodejs"
 if exist "%NODE_DIR%\node.exe" set "PATH=%NODE_DIR%;%PATH%"
-if exist "C:\Program Files\nodejs\node.exe" set "PATH=C:\Program Files\nodejs;%PATH%"
 
 where node >nul 2>nul
 if errorlevel 1 (

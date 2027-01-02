@@ -7,7 +7,7 @@ import type { ConfigManager, AppConfig } from '../src/config.js'
 import { AsrService, type AsrFinalResult, type AsrServiceOptions } from '../src/asr/service.js'
 import { TtsService } from '../src/tts/service.js'
 import { VoiceController } from '../src/voice-controller.js'
-import type { TtsEngine } from '../src/tts/types.js'
+import type { TtsEngine } from '../src/tts/queue.js'
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -23,11 +23,17 @@ function makeConfig(overrides?: { ttsEnabled?: boolean }): AppConfig {
       modelHost: 'https://huggingface.co', openaiEndpoint: 'http://127.0.0.1:9/asr', openaiModel: 'mock',
       dashscopeHost: '', dashscopeModel: '', mimoService: 'token-plan', mimoCluster: 'cn', mimoCustomEndpoint: '',
       mimoModel: '', replacementsText: '', openaiApiKey: '', dashscopeApiKey: '', mimoApiKey: '',
+      localModelDir: '', localEncoderPath: '', localDecoderPath: '', localJoinerPath: '', localTokensPath: '',
+      vadModelPath: '', senseModelPath: '', senseTokensPath: '', whisperModel: 'base', whisperModelPath: '',
+      whisperAcceleration: 'default', whisperPrompt: '', deepgramEndpoint: '', deepgramModel: 'nova-3',
+      tencentAppId: '', tencentEngineType: '16k_zh', volcengineResourceId: 'volc.seedasr.auc',
+      deepgramApiKey: '', tencentSecretId: '', tencentSecretKey: '', volcengineApiKey: '',
     },
     polish: { enabled: false, timeoutMs: 15000, baseUrl: '', model: '', systemPrompt: '', apiKey: '' },
     tts: {
       enabled: overrides?.ttsEnabled ?? true, engine: 'edge', voice: 'v', rate: 1,
-      openaiBaseUrl: '', openaiModel: '', openaiVoice: '', openaiApiKey: '',
+      openaiBaseUrl: '', openaiModel: '', openaiVoice: '', openaiApiKey: '', openaiPreset: 'custom',
+      mimoBaseUrl: '', mimoModel: '', mimoVoice: '', mimoApiKey: '', kokoroPrecision: 'int8', localModelDir: '',
     },
     agent: { workspaceRoot: root, commandTimeoutMs: 30000, maxToolOutputChars: 16000, confirmDangerous: true },
     voice: { autoSubmit: false, autoSubmitDelayMs: 800, silenceRms: 0.015 },
@@ -77,7 +83,7 @@ describe('ASR / TTS module independence', () => {
     })
     const owner = Symbol('ws')
     await asr.startListening(owner, 'once')
-    const samples = new Float32Array(4800).fill(0.05) // 300ms above silenceRms
+    const samples = new Float32Array(4800).fill(0.05)
     asr.handleAudio(owner, new Uint8Array(samples.buffer))
     await asr.stopListening()
 
@@ -158,18 +164,18 @@ describe('VoiceController non-interference', () => {
       expect(cancelTtsSpy).not.toHaveBeenCalled()
       expect(messages.some(m => m.type === 'tts_cancelled')).toBe(false)
 
-      // Legacy barge-in only starts a fresh ASR utterance; it must not stop TTS or the agent.
+
       controller.handleBargeIn(owner)
       expect(controller.asr.isListening()).toBe(true)
       expect(cancelTtsSpy).not.toHaveBeenCalled()
 
-      // Stopping TTS touches only TTS; ASR keeps listening.
+
       controller.stopTts()
       expect(cancelTtsSpy).toHaveBeenCalledWith('manual')
       expect(stopAsrSpy).not.toHaveBeenCalled()
       expect(controller.asr.isListening()).toBe(true)
 
-      // Stopping the agent turn does not stop ASR.
+
       cancelTtsSpy.mockClear()
       controller.stopCurrentTurn()
       expect(cancelTtsSpy).toHaveBeenCalledWith('turn_stopped')

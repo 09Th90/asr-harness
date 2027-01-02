@@ -1,8 +1,6 @@
-import { AppError } from '../errors.js'
-import { readBoundedBuffer } from '../transport-http.js'
+import { AppError, readBoundedBuffer } from '../config.js'
 import type { ChatMessage, LlmUsage, ToolCall, ToolCallDelta } from './types.js'
 
-/** Accumulates streamed tool_calls deltas by index (handles split function names & arguments). */
 export class ToolCallAccumulator {
   private slots = new Map<number, { id: string; name: string; args: string }>()
   private fallbackCounter = 0
@@ -16,7 +14,7 @@ export class ToolCallAccumulator {
       if (typeof d.index === 'number' && Number.isInteger(d.index) && d.index >= 0) {
         idx = d.index
       } else {
-        // Provider omitted index: reuse active slot for fragments without a fresh id, else new slot.
+
         const slot0 = this.slots.get(positionInArray)
         if (d.id && (!slot0 || (slot0.id && slot0.id !== d.id))) {
           idx = this.fallbackCounter
@@ -97,7 +95,6 @@ export interface StreamChatResult {
   finishReason?: string
 }
 
-/** Parse an SSE event block into data payload strings (joining multi-line data fields). */
 export function parseSseBlock(block: string): string[] {
   const lines = block.split(/\r?\n/)
   const dataLines: string[] = []
@@ -114,7 +111,7 @@ export function feedSseBuffer(
   onPayload: (jsonText: string) => void,
 ): void {
   state.buffer += chunkText
-  // Events separated by blank line (LF or CRLF).
+
   while (true) {
     const m = /\r?\n\r?\n/.exec(state.buffer)
     if (!m) break
@@ -200,7 +197,7 @@ export async function streamChatCompletion(opts: StreamChatOptions): Promise<Str
         }
         if (delta.tool_calls) accumulator.addDeltas(delta.tool_calls)
       } else if (first.message) {
-        // Some proxies send non-delta message objects inside stream chunks.
+
         if (typeof first.message.content === 'string') content += first.message.content
         if (Array.isArray(first.message.tool_calls)) {
           first.message.tool_calls.forEach((tc, i) => {

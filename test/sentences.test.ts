@@ -6,8 +6,8 @@ import {
   splitAsrSentences,
   joinVoiceText,
 } from '../src/asr/sentences.js'
-import { splitPcmAtPauses } from '../src/asr/chunks.js'
-import { mimoLanguage } from '../src/asr/mimo.js'
+import { splitPcmAtPauses } from '../src/asr/audio.js'
+import { mimoLanguage } from '../src/asr/providers.js'
 
 describe('ASR language tags and text normalisation', () => {
   it('normalises language tags and flags SenseVoice-required languages', () => {
@@ -21,7 +21,7 @@ describe('ASR language tags and text normalisation', () => {
     expect(isSenseVoiceRequiredLanguage('ko')).toBe(true)
     expect(isSenseVoiceRequiredLanguage('zh')).toBe(false)
     expect(isSenseVoiceRequiredLanguage('en')).toBe(false)
-    // Cloud MiMo language hint accepts ja / ko as well.
+
     expect(mimoLanguage('zh-CN')).toBe('zh')
     expect(mimoLanguage('ja-JP')).toBe('ja')
     expect(mimoLanguage('ko')).toBe('ko')
@@ -34,19 +34,19 @@ describe('ASR language tags and text normalisation', () => {
     expect(normalizeAsrText('Hello   world ,  ok', 'en')).toBe('Hello world, ok')
     expect(normalizeAsrText('ＡＢＣ１２３テスト', 'ja')).toBe('ABC123テスト')
     expect(normalizeAsrText('你好，，世界。。', 'zh')).toBe('你好，世界。')
-    // Korean keeps spaces between eojeol but re-attaches split particles / verb endings.
+
     expect(normalizeAsrText('안녕하세요  세계', 'ko')).toBe('안녕하세요 세계')
     expect(normalizeAsrText('안녕 하 세요 이것 은 한국어 음성 인식 테스트 입니다.', 'ko')).toBe(
       '안녕하세요 이것은 한국어 음성 인식 테스트입니다.',
     )
     expect(normalizeAsrText('단백질은 챙겨 먹 어야 되고 좋 았다', 'ko')).toBe('단백질은 챙겨 먹어야 되고 좋았다')
-    // Bare punctuation (SenseVoice breath / laughter noise) carries no speech content.
+
     expect(normalizeAsrText('!', 'ko')).toBe('')
     expect(normalizeAsrText(' . ', 'ko')).toBe('')
-    // Chunk-stitching duplicate endings are dropped instead of being attached twice.
+
     expect(normalizeAsrText('방식으로 으로 그 실에', 'ko')).toBe('방식으로 그 실에')
     expect(normalizeAsrText('하지 않고 고 먼저', 'ko')).toBe('하지 않고 먼저')
-    // Mixed-language audio: Chinese clips inside a Korean transcript lose stitching spaces.
+
     expect(normalizeAsrText('我们知道 。 即 可 研究', 'ko')).toBe('我们知道。即可研究')
   })
 })

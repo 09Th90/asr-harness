@@ -1,14 +1,5 @@
 #!/usr/bin/env node
-/**
- * Real offline local-ASR child-process smoke test:
- *  - forks compiled dist/asr/local-child.mjs over real Node IPC
- *  - synthesizes speech with Edge TTS -> ffmpeg -> 16kHz mono PCM (or falls back to synthetic PCM)
- *  - streams PCM via `feed`, then runs `final`
- *
- * Usage: node scripts/smoke-local-asr.mjs [--lang zh|en|ja|ko] [--no-sense]
- *  - zh: streaming zipformer (live partials) + VAD + SenseVoice final (explicit zh)
- *  - ja / ko: SenseVoice-only mode (incremental partials + final), streamingEnabled=false
- */
+
 import { fork } from 'node:child_process'
 import { spawnSync } from 'node:child_process'
 import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises'
@@ -19,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const cacheDir = join(root, 'models')
-const mod = await import('../dist/scripts/model-download.mjs')
+const mod = await import('../dist/scripts/models.mjs')
 
 const argv = process.argv.slice(2)
 const langIdx = argv.indexOf('--lang')
@@ -60,8 +51,7 @@ let lastPartialText = ''
 const tmpDir = await mkdtemp(join(tmpdir(), 'asr-smoke-'))
 
 function findFfmpeg() {
-  if (existsSync('D:\\ffmpeg\\bin\\ffmpeg.exe')) return 'D:\\ffmpeg\\bin\\ffmpeg.exe'
-  return 'ffmpeg'
+  return mod.ffmpegPath()
 }
 
 try {
@@ -84,7 +74,7 @@ try {
     console.log(`[${lang}] Generated real speech audio (${(pcm.length / 16000).toFixed(2)}s) via Edge TTS (${voice}) + ffmpeg.`)
   } catch (err) {
     console.log(`Speech synthesis unavailable (${err instanceof Error ? err.message : String(err)}); falling back to synthetic PCM for pipeline-only check.`)
-    // 2s synthetic amplitude-modulated signal so VAD sees non-silent energy.
+
     pcm = new Float32Array(16000 * 2)
     for (let i = 0; i < pcm.length; i++) pcm[i] = 0.1 * Math.sin(2 * Math.PI * 220 * (i / 16000)) * (0.5 + 0.5 * Math.sin(2 * Math.PI * 4 * (i / 16000)))
   }
@@ -148,12 +138,12 @@ try {
     console.log(`[${lang}] Child process initialized (${streamingEnabled ? 'zipformer + Silero VAD' : 'SenseVoice-only'}${paths.sense ? ' + SenseVoice worker' : ''}).`)
 
     const streamId = 'smoke-stream-1'
-    const chunkSize = 3200 // 200ms
+    const chunkSize = 3200
     for (let off = 0; off < pcm.length; off += chunkSize) {
       const slice = pcm.subarray(off, Math.min(off + chunkSize, pcm.length))
       const bytes = Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength)
       await rpc({ kind: 'feed', streamId, pcmBase64: bytes.toString('base64') })
-      // SenseVoice-only mode decodes partials asynchronously; pace the feed so live previews can land.
+
       if (!streamingEnabled) await sleep(80)
     }
     if (!streamingEnabled && usedRealSpeech) {

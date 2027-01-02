@@ -97,16 +97,21 @@
         <label>识别后端
           <select id="cfg-asrBackend">
             <option value="local">本地流式 ASR（离线免 Key）</option>
+            <option value="whisper">本地 Whisper（离线免 Key）</option>
             <option value="openai">OpenAI 兼容（Groq / 硅基流动 / 自定义）</option>
             <option value="dashscope">阿里云百炼同步 ASR</option>
             <option value="mimo">小米 MiMo ASR</option>
+            <option value="deepgram">Deepgram</option>
+            <option value="tencent">腾讯云录音文件识别</option>
+            <option value="volcengine">火山引擎录音文件识别</option>
+            <option value="webspeech">浏览器 Web Speech（Chrome/Edge）</option>
           </select>
         </label>
 
         <div id="group-local">
           <div class="grid-2">
             <label>识别语言
-              <select id="cfg-localLang"><option value="zh">中文（中英混说）</option><option value="en">English（Kroko 流式）</option><option value="ja">日本語（SenseVoice）</option><option value="ko">한국어（SenseVoice）</option></select>
+              <select id="cfg-localLang"><option value="auto">自动</option><option value="zh">中文（中英混说）</option><option value="en">English（Kroko 流式）</option><option value="ja">日本語（SenseVoice）</option><option value="ko">한국어（SenseVoice）</option></select>
             </label>
             <label>模型源
               <select id="cfg-modelHost"><option value="https://huggingface.co">huggingface.co</option><option value="https://hf-mirror.com">hf-mirror.com 镜像</option></select>
@@ -120,6 +125,41 @@
             <span class="inline-result" id="modelStatusLine"></span>
           </div>
           <progress id="modelProgressBar" value="0" max="100" class="progress hidden"></progress>
+          <details>
+            <summary>自定义本地模型（留空使用内置下载）</summary>
+            <label>模型目录<input id="cfg-localModelDir" type="text" /></label>
+            <label>VAD 模型<input id="cfg-vadModelPath" type="text" /></label>
+            <label>SenseVoice 模型<input id="cfg-senseModelPath" type="text" /></label>
+            <label>SenseVoice 词表<input id="cfg-senseTokensPath" type="text" /></label>
+            <label>流式 Encoder<input id="cfg-localEncoderPath" type="text" /></label>
+            <label>流式 Decoder<input id="cfg-localDecoderPath" type="text" /></label>
+            <label>流式 Joiner<input id="cfg-localJoinerPath" type="text" /></label>
+            <label>流式 Tokens<input id="cfg-localTokensPath" type="text" /></label>
+          </details>
+        </div>
+
+        <div id="group-whisper" class="hidden">
+          <div class="grid-2">
+            <label>Whisper 模型
+              <select id="cfg-whisperModel">
+                <option value="tiny">tiny</option>
+                <option value="base">base</option>
+                <option value="small">small</option>
+                <option value="medium">medium</option>
+                <option value="large">large</option>
+                <option value="turbo">turbo</option>
+              </select>
+            </label>
+            <label>加速
+              <select id="cfg-whisperAcceleration">
+                <option value="default">默认</option>
+                <option value="vulkan">Vulkan</option>
+                <option value="cuda">CUDA</option>
+              </select>
+            </label>
+          </div>
+          <label>自定义 GGML 模型路径<input id="cfg-whisperModelPath" type="text" /></label>
+          <label>提示词 Prompt<input id="cfg-whisperPrompt" type="text" /></label>
         </div>
 
         <div id="group-openai" class="hidden">
@@ -151,6 +191,46 @@
           </div>
         </div>
 
+        <div id="group-deepgram" class="hidden">
+          <label>Endpoint<input id="cfg-deepgramEndpoint" type="text" /></label>
+          <label>模型<input id="cfg-deepgramModel" type="text" /></label>
+          <div class="key-row">
+            <input id="cfg-asrDeepgramKey" type="password" placeholder="Deepgram API Key" autocomplete="off" />
+            <span class="key-mask" id="keyStatus-asrDeepgram"></span>
+            <button type="button" class="btn small ghost clear-key" data-key="asrDeepgram">清除</button>
+          </div>
+        </div>
+
+        <div id="group-tencent" class="hidden">
+          <div class="grid-2">
+            <label>AppId<input id="cfg-tencentAppId" type="text" /></label>
+            <label>引擎类型<input id="cfg-tencentEngineType" type="text" placeholder="16k_zh" /></label>
+          </div>
+          <div class="key-row">
+            <input id="cfg-tencentSecretId" type="password" placeholder="SecretId" autocomplete="off" />
+            <span class="key-mask" id="keyStatus-asrTencentId"></span>
+            <button type="button" class="btn small ghost clear-key" data-key="asrTencentId">清除</button>
+          </div>
+          <div class="key-row">
+            <input id="cfg-tencentSecretKey" type="password" placeholder="SecretKey" autocomplete="off" />
+            <span class="key-mask" id="keyStatus-asrTencentKey"></span>
+            <button type="button" class="btn small ghost clear-key" data-key="asrTencentKey">清除</button>
+          </div>
+        </div>
+
+        <div id="group-volcengine" class="hidden">
+          <label>Resource Id<input id="cfg-volcengineResourceId" type="text" /></label>
+          <div class="key-row">
+            <input id="cfg-volcengineKey" type="password" placeholder="Volcengine API Key" autocomplete="off" />
+            <span class="key-mask" id="keyStatus-asrVolcengine"></span>
+            <button type="button" class="btn small ghost clear-key" data-key="asrVolcengine">清除</button>
+          </div>
+        </div>
+
+        <div id="group-webspeech" class="hidden">
+          <div class="cfg-hint">浏览器原生 Web Speech 识别：不经过本地服务转码，按所选语言识别。</div>
+        </div>
+
         <label>静音断句时长 (ms)<input id="cfg-silenceMs" type="number" min="500" max="5000" step="100" /></label>
         <label>识别后词表替换（每行：错误词1,错误词2 =&gt; 正确词）<textarea id="cfg-replacements" rows="3" placeholder="阿巴斯 => ASR&#10;哈尼斯 => Harness"></textarea></label>
       </details>
@@ -169,6 +249,9 @@
           <select id="cfg-ttsEngine">
             <option value="edge">Edge TTS（免费免 Key）</option>
             <option value="openai">OpenAI 兼容 /audio/speech</option>
+            <option value="mimo">小米 MiMo TTS</option>
+            <option value="vits">本地 VITS（离线）</option>
+            <option value="kokoro">本地 Kokoro（离线）</option>
           </select>
         </label>
         <div id="group-edgeTts">
@@ -186,6 +269,14 @@
           </label>
         </div>
         <div id="group-openaiTts" class="hidden">
+          <label>预设
+            <select id="cfg-openaiTtsPreset">
+              <option value="custom">自定义</option>
+              <option value="openai">OpenAI</option>
+              <option value="siliconflow">硅基流动</option>
+              <option value="selfhosted-vllm">自建 vLLM</option>
+            </select>
+          </label>
           <label>Base URL<input id="cfg-openaiTtsBaseUrl" type="text" /></label>
           <label>模型<input id="cfg-openaiTtsModel" type="text" /></label>
           <label>音色<input id="cfg-openaiTtsVoice" type="text" /></label>
@@ -194,6 +285,28 @@
             <span class="key-mask" id="keyStatus-ttsOpenai"></span>
             <button type="button" class="btn small ghost clear-key" data-key="ttsOpenai" id="clearKey-ttsOpenai">清除</button>
           </div>
+        </div>
+        <div id="group-mimoTts" class="hidden">
+          <label>Base URL<input id="cfg-mimoTtsBaseUrl" type="text" /></label>
+          <label>模型<input id="cfg-mimoTtsModel" type="text" /></label>
+          <label>音色<input id="cfg-mimoTtsVoice" type="text" /></label>
+          <div class="key-row">
+            <input id="cfg-mimoTtsKey" type="password" placeholder="MiMo API Key" autocomplete="off" />
+            <span class="key-mask" id="keyStatus-ttsMimo"></span>
+            <button type="button" class="btn small ghost clear-key" data-key="ttsMimo">清除</button>
+          </div>
+        </div>
+        <div id="group-localTts" class="hidden">
+          <div class="grid-2">
+            <label>本地音色<input id="cfg-localTtsVoice" type="text" placeholder="vits: suyingxue / kokoro: zf_xiaobei 或 0-102" /></label>
+            <label>Kokoro 精度
+              <select id="cfg-kokoroPrecision">
+                <option value="int8">int8</option>
+                <option value="fp32">fp32</option>
+              </select>
+            </label>
+          </div>
+          <label>本地模型目录（留空自动下载）<input id="cfg-ttsLocalModelDir" type="text" /></label>
         </div>
         <label>语速 / Rate：<span id="ttsRateVal">1.0</span>
           <input id="cfg-ttsRate" type="range" min="0.6" max="1.6" step="0.05" />

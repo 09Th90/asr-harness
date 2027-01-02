@@ -1,11 +1,5 @@
 #!/usr/bin/env node
-/**
- * End-to-end smoke test using the real compiled server (dist/index.js):
- *   - starts an isolated mock OpenAI-compatible SSE LLM server on 127.0.0.1
- *   - spawns dist/index.js as a child process with isolated data/workspace directories
- *   - verifies token + Origin security, tool_calls streaming assembly, read-only tool execution,
- *     multi-step agent loop completion, and mid-turn interruption (Esc/stop_turn)
- */
+
 import http from 'node:http'
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises'
@@ -54,7 +48,7 @@ async function startMockLlm() {
     }
 
     if (!hasToolResult) {
-      // Emit tool_calls split across awkward SSE boundaries to exercise incremental assembly.
+
       const args = '{}'
       res.write(sseChunk({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_', type: 'function', function: { name: 'get_time', arguments: '' } }] }, finish_reason: null }] }))
       await sleep(15)
@@ -126,7 +120,7 @@ function wsConnect(token, origin) {
 }
 
 try {
-  // Wait until server URL line is printed (or TCP responds).
+
   let runningUrl = ''
   const deadline = Date.now() + 20_000
   while (Date.now() < deadline) {
@@ -139,29 +133,29 @@ try {
   assert.ok(token && token.length >= 32, 'token must be non-trivial')
   console.log('[1/5] Server started, URL + random token OK')
 
-  // Unauthenticated REST /api/settings must be rejected.
+
   const unauth = await fetch(`http://127.0.0.1:${port}/api/settings`)
   assert.equal(unauth.status, 401)
-  // Wrong Origin on authenticated request must be rejected.
+
   const badOrigin = await fetch(`http://127.0.0.1:${port}/api/settings`, {
     headers: { Authorization: `Bearer ${token}`, Origin: 'http://evil.example' },
   })
   assert.equal(badOrigin.status, 401)
-  // Authenticated GET /api/settings must NOT leak apiKey plaintext.
+
   const authRes = await fetch(`http://127.0.0.1:${port}/api/settings`, { headers: { Authorization: `Bearer ${token}` } })
   assert.equal(authRes.status, 200)
   const pubSettings = await authRes.json()
   assert.equal(pubSettings.settings.llm.apiKey, undefined)
   assert.equal(pubSettings.secrets.llmApiKey.configured, true)
   assert.ok(JSON.stringify(pubSettings).indexOf('e2e-mock-key') === -1, 'plaintext key must never be returned')
-  // Index page loads and exposes JS bundle.
+
   const indexHtml = await (await fetch(runningUrl)).text()
   assert.ok(indexHtml.includes('app.js'))
   console.log('[2/5] Token/Origin auth + secret masking OK')
 
-  // WS without token must fail.
+
   await assert.rejects(() => wsConnect('wrong-token'))
-  // Valid WS connection with same-origin header.
+
   const ws = await wsConnect(token, `http://127.0.0.1:${port}`)
   const events = []
   const waiters = []
@@ -197,7 +191,7 @@ try {
   assert.ok(assistantDeltas.includes('工具调用已完成'), `unexpected assistant text: ${assistantDeltas}`)
   console.log('[3/5] WS Agent tool-calling loop (SSE tool_calls -> get_time -> final answer) OK')
 
-  // Turn 2: history includes previous turn (with a prior tool message), mock replies directly in 1 step.
+
   const beforeCalls = mock.count()
   const prevDoneIds = new Set(events.filter(e => e.type === 'turn_done').map(e => e.turnId))
   ws.send(JSON.stringify({ type: 'send_text', text: '请直接回复确认' }))
@@ -206,11 +200,11 @@ try {
   assert.ok(mock.count() === beforeCalls + 1)
   console.log('[4/5] Second turn + multi-turn history OK')
 
-  // Interrupt long streaming response mid-turn.
+
   const beforeCount = events.filter(e => e.type === 'turn_done').length
   ws.send(JSON.stringify({ type: 'send_text', text: '慢速长回复测试' }))
   await waitFor(m => m.type === 'llm_delta' && m.delta.includes('第2段'))
-  // stop_tts must be independent from the agent/ASR: it must not abort the active turn.
+
   ws.send(JSON.stringify({ type: 'stop_tts' }))
   await sleep(300)
   assert.equal(events.filter(e => e.type === 'turn_done').length, beforeCount, 'stop_tts must not abort the active turn')

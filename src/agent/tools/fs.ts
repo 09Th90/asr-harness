@@ -12,7 +12,7 @@ export function resolveInsideRoot(root: string, target: string): { ok: true; abs
   if (rel !== '' && (rel.startsWith('..') || path.isAbsolute(rel))) {
     return { ok: false, error: `Path "${target}" is outside workspace root (${rootAbs})` }
   }
-  // Symlink containment: nearest existing ancestor's real path must also be inside root's real path.
+
   try {
     const rootReal = existsSync(rootAbs) ? realpathSync(rootAbs) : rootAbs
     let probe = absPath

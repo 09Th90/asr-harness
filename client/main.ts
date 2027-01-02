@@ -23,6 +23,7 @@ const state = {
   asrTranscribing: false,
   aecActive: true,
   backend: 'local',
+  lang: 'zh',
   autoSubmit: true,
   voiceRate: 1,
   settingsView: null as null | { settings: JsonMap; secrets: Record<string, { configured: boolean; mask: string }> },
@@ -39,6 +40,76 @@ const toolCards = new Map<string, { root: HTMLDivElement; status: HTMLSpanElemen
 let activeConfirmCallId: string | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 
+type WebSpeechResult = { isFinal: boolean; 0?: { transcript?: string } }
+type WebSpeechRecognition = {
+  lang: string
+  continuous: boolean
+  interimResults: boolean
+  onresult: ((ev: { results: ArrayLike<WebSpeechResult>; resultIndex: number }) => void) | null
+  onerror: ((ev: { error?: string }) => void) | null
+  onend: (() => void) | null
+  start: () => void
+  stop: () => void
+  abort: () => void
+}
+let webSpeech: WebSpeechRecognition | null = null
+let webSpeechWanted = false
+
+function webSpeechLang(): string {
+  if (state.lang === 'ja') return 'ja-JP'
+  if (state.lang === 'ko') return 'ko-KR'
+  if (state.lang === 'en') return 'en-US'
+  return 'zh-CN'
+}
+
+function stopWebSpeech(): void {
+  webSpeechWanted = false
+  const rec = webSpeech
+  webSpeech = null
+  if (rec) {
+    try { rec.onend = null; rec.onresult = null; rec.onerror = null; rec.abort() } catch { /* ignore */ }
+  }
+}
+
+function startWebSpeech(): void {
+  const holder = window as unknown as {
+    SpeechRecognition?: new () => WebSpeechRecognition
+    webkitSpeechRecognition?: new () => WebSpeechRecognition
+  }
+  const Ctor = holder.SpeechRecognition || holder.webkitSpeechRecognition
+  if (!Ctor) {
+    showToast('当前浏览器不支持 Web Speech，请改用 Chrome 或 Edge')
+    return
+  }
+  stopWebSpeech()
+  const rec = new Ctor()
+  rec.lang = webSpeechLang()
+  rec.continuous = true
+  rec.interimResults = true
+  rec.onresult = (ev) => {
+    let interim = ''
+    for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
+      const r = ev.results[i]
+      const text = String(r[0]?.transcript || '').trim()
+      if (!text) continue
+      if (r.isFinal) sendJson({ type: 'webspeech_final', text })
+      else interim += text
+    }
+    if (interim.trim()) sendJson({ type: 'webspeech_partial', text: interim.trim() })
+  }
+  rec.onerror = (ev) => {
+    if (ev.error && ev.error !== 'no-speech' && ev.error !== 'aborted') showToast(`Web Speech 错误：${ev.error}`)
+  }
+  rec.onend = () => {
+    if (webSpeechWanted && state.listening) {
+      try { rec.start() } catch { /* ignore */ }
+    }
+  }
+  webSpeech = rec
+  webSpeechWanted = true
+  try { rec.start() } catch { /* ignore */ }
+}
+
 const capture = new MicCapture({
   onPcm: (chunk) => handleMicPcm(chunk),
   onState: (running, aec) => {
@@ -50,13 +121,12 @@ const capture = new MicCapture({
 })
 
 function handleMicPcm(chunk: Float32Array): void {
-  // ASR streams independently of TTS playback: audio is always forwarded while listening.
+
   if (!state.wsOpen || !state.listening) return
   const buf = chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength)
   try {
     ws?.send(buf)
   } catch {
-    // socket closing; ignore
   }
 }
 
@@ -78,6 +148,7 @@ function connectWs(): void {
     state.wsOpen = false
     state.listening = false
     capture.stop()
+    stopWebSpeech()
     refreshStatusUI()
     scheduleReconnect()
   }
@@ -129,7 +200,7 @@ async function api(path: string, method = 'GET', body?: JsonMap): Promise<JsonMa
 }
 
 function refreshStatusUI(): void {
-  // Top status pill: connection / agent only.
+
   const pill = qs('statusPill')
   const text = qs('statusText')
   pill.classList.remove('listening', 'busy', 'speaking')
@@ -142,7 +213,7 @@ function refreshStatusUI(): void {
     text.textContent = '空闲'
   }
 
-  // ASR pill: independent microphone state.
+
   const asrPill = qs('asrStatusPill')
   const asrText = qs('asrStatusText')
   asrPill.classList.remove('listening', 'busy', 'speaking')
@@ -156,7 +227,7 @@ function refreshStatusUI(): void {
     asrText.textContent = 'ASR 未收音'
   }
 
-  // Mic button depends only on ASR state/mode, never on TTS or agent state.
+
   const micBtn = qs<HTMLButtonElement>('micBtn')
   micBtn.classList.toggle('listening', state.listening)
   if (state.mode === 'hold') {
@@ -165,7 +236,7 @@ function refreshStatusUI(): void {
     micBtn.textContent = state.listening ? '■ 停止收音' : '🎙 开始说话'
   }
 
-  // TTS pill: independent speech state.
+
   const ttsPill = qs('ttsStatusPill')
   const ttsText = qs('ttsStatusText')
   ttsPill.classList.remove('listening', 'busy', 'speaking')
@@ -180,10 +251,25 @@ function refreshStatusUI(): void {
     ttsText.textContent = 'TTS 空闲'
   }
 
-  qs('asrBadge').textContent =
-    state.backend === 'local' ? '本地 ASR' :
-    state.backend === 'openai' ? 'OpenAI ASR' :
-    state.backend === 'dashscope' ? '百炼 ASR' : 'MiMo ASR'
+  qs('asrBadge').textContent = ASR_BADGES[state.backend] || `${state.backend} ASR`
+}
+
+const ASR_BADGES: Record<string, string> = {
+  local: '本地 ASR',
+  whisper: 'Whisper ASR',
+  openai: 'OpenAI ASR',
+  dashscope: '百炼 ASR',
+  mimo: 'MiMo ASR',
+  deepgram: 'Deepgram ASR',
+  tencent: '腾讯云 ASR',
+  volcengine: '火山引擎 ASR',
+  webspeech: 'Web Speech',
+}
+
+const TTS_OPENAI_PRESETS: Record<string, { baseUrl: string; model: string; voice: string }> = {
+  openai: { baseUrl: 'https://api.openai.com/v1', model: 'tts-1', voice: 'alloy' },
+  siliconflow: { baseUrl: 'https://api.siliconflow.cn/v1', model: 'FunAudioLLM/CosyVoice2-0.5B', voice: 'alex' },
+  'selfhosted-vllm': { baseUrl: 'http://127.0.0.1:8000/v1', model: 'tts-1', voice: 'default' },
 }
 
 function setSubtitle(text: string): void {
@@ -192,7 +278,6 @@ function setSubtitle(text: string): void {
 
 const MAX_SUBTITLE_LINES = 4
 
-/** Render live / final ASR captions as stacked sentence lines instead of one oversized single line. */
 function setSubtitleSegments(segments: unknown, fallbackText: unknown): void {
   const el = qs('subtitleText')
   const list = Array.isArray(segments)
@@ -306,6 +391,7 @@ function handleServerEvent(msg: JsonMap): void {
       }
       if (!state.listening) {
         capture.stop()
+        stopWebSpeech()
         state.asrTranscribing = false
         setSubtitle('收音已结束')
       }
@@ -420,7 +506,6 @@ function handleServerEvent(msg: JsonMap): void {
       break
     case 'turn_done': {
       if (!msg.aborted) {
-        // Mark bubble final; duration info small footer not necessary.
       }
       currentTextBubble = null
       if (lastTurnId) player.activeTurnId = lastTurnId
@@ -465,6 +550,13 @@ function startMic(mode?: string): void {
     showToast('正在连接本地服务，请稍后再点麦克风')
     return
   }
+  if (state.backend === 'webspeech') {
+    sendJson({ type: 'start_listening', mode: m })
+    startWebSpeech()
+    setSubtitle('请说话…')
+    refreshStatusUI()
+    return
+  }
   capture.start()
     .then(() => {
       state.aecActive = capture.aecActive
@@ -478,12 +570,11 @@ function startMic(mode?: string): void {
 }
 
 function stopMic(): void {
-  // Stop local capture first so queued PCM frames are already flushed before stop_listening arrives.
+  stopWebSpeech()
   capture.stop()
   sendJson({ type: 'stop_listening' })
 }
 
-/** Stop the active reply/TTS only; microphone listening is an independent subsystem and keeps running. */
 function interruptEverything(): void {
   player.cancel()
   state.ttsPlaying = false
@@ -498,7 +589,6 @@ function interruptEverything(): void {
   refreshStatusUI()
 }
 
-/** Stop TTS playback/synthesis only; ASR and agent state are untouched. */
 function stopTts(): void {
   player.cancel()
   state.ttsPlaying = false
@@ -568,6 +658,13 @@ function bindUiEvents(): void {
   qs('cfg-asrBackend').addEventListener('change', updateConditionalSettingsGroups)
   qs('cfg-localLang').addEventListener('change', updateConditionalSettingsGroups)
   qs('cfg-ttsEngine').addEventListener('change', updateConditionalSettingsGroups)
+  qs('cfg-openaiTtsPreset').addEventListener('change', () => {
+    const preset = TTS_OPENAI_PRESETS[getVal('cfg-openaiTtsPreset')]
+    if (!preset) return
+    setVal('cfg-openaiTtsBaseUrl', preset.baseUrl)
+    setVal('cfg-openaiTtsModel', preset.model)
+    setVal('cfg-openaiTtsVoice', preset.voice)
+  })
   qs('cfg-ttsRate').addEventListener('input', (e) => {
     qs('ttsRateVal').textContent = Number((e.target as HTMLInputElement).value).toFixed(2)
   })
@@ -623,11 +720,15 @@ function submitTextInput(): void {
 
 function updateConditionalSettingsGroups(): void {
   const asr = qs<HTMLSelectElement>('cfg-asrBackend').value
-  qs('group-local').classList.toggle('hidden', asr !== 'local')
+  qs('group-local').classList.toggle('hidden', asr !== 'local' && asr !== 'whisper' && asr !== 'webspeech')
+  qs('group-whisper').classList.toggle('hidden', asr !== 'whisper')
   qs('group-openai').classList.toggle('hidden', asr !== 'openai')
   qs('group-dashscope').classList.toggle('hidden', asr !== 'dashscope')
   qs('group-mimo').classList.toggle('hidden', asr !== 'mimo')
-  // ja / ko are recognised by SenseVoice only: force-enable and lock the checkbox, explain why.
+  qs('group-deepgram').classList.toggle('hidden', asr !== 'deepgram')
+  qs('group-tencent').classList.toggle('hidden', asr !== 'tencent')
+  qs('group-volcengine').classList.toggle('hidden', asr !== 'volcengine')
+  qs('group-webspeech').classList.toggle('hidden', asr !== 'webspeech')
   const localLang = qs<HTMLSelectElement>('cfg-localLang')?.value || 'zh'
   const senseOnly = localLang === 'ja' || localLang === 'ko'
   const senseBox = qs<HTMLInputElement>('cfg-useSenseVoice')
@@ -642,12 +743,16 @@ function updateConditionalSettingsGroups(): void {
   const hint = qs('cfg-senseHint')
   if (hint) {
     hint.textContent = senseOnly
-      ? '日语 / 韩语没有本地流式模型：由 SenseVoice 显式语言增量识别（实时预览 + 停顿分段定稿），已自动启用。'
-      : '中文 / 英文：流式 Zipformer 实时预览，句末由 SenseVoice 按所选语言定稿；长句按停顿分段解码并按上下文断句显示。'
+      ? '日语 / 韩语由 SenseVoice 显式语言增量识别（实时预览 + 停顿分段定稿），已自动启用。'
+      : localLang === 'auto'
+        ? '自动模式由 SenseVoice 检测语种并按上下文断句。'
+        : '中文 / 英文：流式 Zipformer 实时预览，句末由 SenseVoice 按所选语言定稿；长句按停顿分段解码并按上下文断句显示。'
   }
   const tts = qs<HTMLSelectElement>('cfg-ttsEngine').value
   qs('group-edgeTts').classList.toggle('hidden', tts !== 'edge')
   qs('group-openaiTts').classList.toggle('hidden', tts !== 'openai')
+  qs('group-mimoTts').classList.toggle('hidden', tts !== 'mimo')
+  qs('group-localTts').classList.toggle('hidden', tts !== 'vits' && tts !== 'kokoro')
 }
 
 const pendingKeyChanges = new Map<string, string | null>()
@@ -657,7 +762,12 @@ const KEY_FIELD_DEF: Record<string, { patchPath: [string, string]; inputId: stri
   asrOpenai: { patchPath: ['asr', 'openaiApiKey'], inputId: 'cfg-asrOpenaiKey', secretKey: 'asrOpenaiApiKey' },
   asrDashscope: { patchPath: ['asr', 'dashscopeApiKey'], inputId: 'cfg-dashscopeKey', secretKey: 'asrDashscopeApiKey' },
   asrMimo: { patchPath: ['asr', 'mimoApiKey'], inputId: 'cfg-asrMimoKey', secretKey: 'asrMimoApiKey' },
+  asrDeepgram: { patchPath: ['asr', 'deepgramApiKey'], inputId: 'cfg-asrDeepgramKey', secretKey: 'asrDeepgramApiKey' },
+  asrTencentId: { patchPath: ['asr', 'tencentSecretId'], inputId: 'cfg-tencentSecretId', secretKey: 'asrTencentSecretId' },
+  asrTencentKey: { patchPath: ['asr', 'tencentSecretKey'], inputId: 'cfg-tencentSecretKey', secretKey: 'asrTencentSecretKey' },
+  asrVolcengine: { patchPath: ['asr', 'volcengineApiKey'], inputId: 'cfg-volcengineKey', secretKey: 'asrVolcengineApiKey' },
   ttsOpenai: { patchPath: ['tts', 'openaiApiKey'], inputId: 'cfg-openaiTtsKey', secretKey: 'ttsOpenaiApiKey' },
+  ttsMimo: { patchPath: ['tts', 'mimoApiKey'], inputId: 'cfg-mimoTtsKey', secretKey: 'ttsMimoApiKey' },
 }
 
 function updateKeyMaskUI(): void {
@@ -708,11 +818,28 @@ function fillSettingsForm(view: { settings: JsonMap; secrets: Record<string, { c
   setVal('cfg-modelHost', s.asr.modelHost)
   setCheck('cfg-useSenseVoice', s.asr.useSenseVoice)
   setCheck('cfg-senseITN', s.asr.senseITN)
+  setVal('cfg-localModelDir', s.asr.localModelDir ?? '')
+  setVal('cfg-localEncoderPath', s.asr.localEncoderPath ?? '')
+  setVal('cfg-localDecoderPath', s.asr.localDecoderPath ?? '')
+  setVal('cfg-localJoinerPath', s.asr.localJoinerPath ?? '')
+  setVal('cfg-localTokensPath', s.asr.localTokensPath ?? '')
+  setVal('cfg-vadModelPath', s.asr.vadModelPath ?? '')
+  setVal('cfg-senseModelPath', s.asr.senseModelPath ?? '')
+  setVal('cfg-senseTokensPath', s.asr.senseTokensPath ?? '')
+  setVal('cfg-whisperModel', s.asr.whisperModel ?? 'base')
+  setVal('cfg-whisperModelPath', s.asr.whisperModelPath ?? '')
+  setVal('cfg-whisperAcceleration', s.asr.whisperAcceleration ?? 'default')
+  setVal('cfg-whisperPrompt', s.asr.whisperPrompt ?? '')
   setVal('cfg-asrOpenaiEndpoint', s.asr.openaiEndpoint)
   setVal('cfg-asrOpenaiModel', s.asr.openaiModel)
   setVal('cfg-dashscopeHost', s.asr.dashscopeHost)
   setVal('cfg-dashscopeModel', s.asr.dashscopeModel)
   setVal('cfg-mimoModel', s.asr.mimoModel)
+  setVal('cfg-deepgramEndpoint', s.asr.deepgramEndpoint ?? '')
+  setVal('cfg-deepgramModel', s.asr.deepgramModel ?? '')
+  setVal('cfg-tencentAppId', s.asr.tencentAppId ?? '')
+  setVal('cfg-tencentEngineType', s.asr.tencentEngineType ?? '16k_zh')
+  setVal('cfg-volcengineResourceId', s.asr.volcengineResourceId ?? '')
   setVal('cfg-silenceMs', s.asr.silenceMs)
   setVal('cfg-replacements', s.asr.replacementsText)
 
@@ -725,9 +852,16 @@ function fillSettingsForm(view: { settings: JsonMap; secrets: Record<string, { c
   setVal('cfg-ttsVoice', s.tts.voice)
   setVal('cfg-ttsRate', s.tts.rate)
   qs('ttsRateVal').textContent = Number(s.tts.rate).toFixed(2)
+  setVal('cfg-openaiTtsPreset', s.tts.openaiPreset ?? 'custom')
   setVal('cfg-openaiTtsBaseUrl', s.tts.openaiBaseUrl)
   setVal('cfg-openaiTtsModel', s.tts.openaiModel)
   setVal('cfg-openaiTtsVoice', s.tts.openaiVoice)
+  setVal('cfg-mimoTtsBaseUrl', s.tts.mimoBaseUrl ?? '')
+  setVal('cfg-mimoTtsModel', s.tts.mimoModel ?? '')
+  setVal('cfg-mimoTtsVoice', s.tts.mimoVoice ?? '')
+  setVal('cfg-kokoroPrecision', s.tts.kokoroPrecision ?? 'int8')
+  setVal('cfg-ttsLocalModelDir', s.tts.localModelDir ?? '')
+  setVal('cfg-localTtsVoice', s.tts.engine === 'vits' || s.tts.engine === 'kokoro' ? s.tts.voice : '')
 
   setVal('cfg-workspaceRoot', s.agent.workspaceRoot)
   setCheck('cfg-autoSubmit', s.voice.autoSubmit)
@@ -773,11 +907,28 @@ async function saveSettings(): Promise<void> {
   put('asr', 'modelHost', getVal('cfg-modelHost'))
   put('asr', 'useSenseVoice', getCheck('cfg-useSenseVoice'))
   put('asr', 'senseITN', getCheck('cfg-senseITN'))
+  put('asr', 'localModelDir', getVal('cfg-localModelDir').trim())
+  put('asr', 'localEncoderPath', getVal('cfg-localEncoderPath').trim())
+  put('asr', 'localDecoderPath', getVal('cfg-localDecoderPath').trim())
+  put('asr', 'localJoinerPath', getVal('cfg-localJoinerPath').trim())
+  put('asr', 'localTokensPath', getVal('cfg-localTokensPath').trim())
+  put('asr', 'vadModelPath', getVal('cfg-vadModelPath').trim())
+  put('asr', 'senseModelPath', getVal('cfg-senseModelPath').trim())
+  put('asr', 'senseTokensPath', getVal('cfg-senseTokensPath').trim())
+  put('asr', 'whisperModel', getVal('cfg-whisperModel'))
+  put('asr', 'whisperModelPath', getVal('cfg-whisperModelPath').trim())
+  put('asr', 'whisperAcceleration', getVal('cfg-whisperAcceleration'))
+  put('asr', 'whisperPrompt', getVal('cfg-whisperPrompt').trim())
   put('asr', 'openaiEndpoint', getVal('cfg-asrOpenaiEndpoint').trim())
   put('asr', 'openaiModel', getVal('cfg-asrOpenaiModel').trim())
   put('asr', 'dashscopeHost', getVal('cfg-dashscopeHost').trim())
   put('asr', 'dashscopeModel', getVal('cfg-dashscopeModel').trim())
   put('asr', 'mimoModel', getVal('cfg-mimoModel').trim())
+  put('asr', 'deepgramEndpoint', getVal('cfg-deepgramEndpoint').trim())
+  put('asr', 'deepgramModel', getVal('cfg-deepgramModel').trim())
+  put('asr', 'tencentAppId', getVal('cfg-tencentAppId').trim())
+  put('asr', 'tencentEngineType', getVal('cfg-tencentEngineType').trim())
+  put('asr', 'volcengineResourceId', getVal('cfg-volcengineResourceId').trim())
   put('asr', 'silenceMs', Number(getVal('cfg-silenceMs')))
   put('asr', 'replacementsText', getVal('cfg-replacements'))
 
@@ -786,12 +937,19 @@ async function saveSettings(): Promise<void> {
   put('polish', 'model', getVal('cfg-polishModel').trim())
 
   put('tts', 'enabled', getCheck('cfg-ttsEnabled'))
-  put('tts', 'engine', getVal('cfg-ttsEngine'))
-  put('tts', 'voice', getVal('cfg-ttsVoice').trim())
+  const ttsEngine = getVal('cfg-ttsEngine')
+  put('tts', 'engine', ttsEngine)
+  put('tts', 'voice', ttsEngine === 'vits' || ttsEngine === 'kokoro' ? getVal('cfg-localTtsVoice').trim() : getVal('cfg-ttsVoice').trim())
   put('tts', 'rate', Number(getVal('cfg-ttsRate')))
+  put('tts', 'openaiPreset', getVal('cfg-openaiTtsPreset'))
   put('tts', 'openaiBaseUrl', getVal('cfg-openaiTtsBaseUrl').trim())
   put('tts', 'openaiModel', getVal('cfg-openaiTtsModel').trim())
   put('tts', 'openaiVoice', getVal('cfg-openaiTtsVoice').trim())
+  put('tts', 'mimoBaseUrl', getVal('cfg-mimoTtsBaseUrl').trim())
+  put('tts', 'mimoModel', getVal('cfg-mimoTtsModel').trim())
+  put('tts', 'mimoVoice', getVal('cfg-mimoTtsVoice').trim())
+  put('tts', 'kokoroPrecision', getVal('cfg-kokoroPrecision'))
+  put('tts', 'localModelDir', getVal('cfg-ttsLocalModelDir').trim())
 
   put('agent', 'workspaceRoot', getVal('cfg-workspaceRoot').trim())
   put('agent', 'confirmDangerous', getCheck('cfg-confirmDangerous'))
@@ -817,6 +975,7 @@ async function saveSettings(): Promise<void> {
     }
     state.settingsView = view
     state.backend = String((view.settings.asr as JsonMap).backend)
+    state.lang = String((view.settings.asr as JsonMap).localLanguage || 'zh')
     state.autoSubmit = Boolean((view.settings.voice as JsonMap).autoSubmit)
     state.effectiveWorkspaceRoot = view.effectiveWorkspaceRoot
     qs('workspaceTip').textContent = `工作区: ${view.effectiveWorkspaceRoot}`
@@ -836,10 +995,11 @@ async function loadModelStatus(): Promise<void> {
     const m = res.models
     if (!m) return
     const fmtMb = (b: number): string => (b / 1024 / 1024).toFixed(0) + 'MB'
+    const whisperKey = Object.keys(m).find(k => k.startsWith('whisper'))
+    const whisperText = whisperKey ? ` · Whisper ${m[whisperKey]?.ready ? '已缓存' : '未下载'}` : ''
     qs('modelStatusLine').textContent =
-      `中文 ${m.zh?.ready ? '已缓存(' + fmtMb(m.zh.bytes) + ')' : '未下载'} · VAD ${m.vad?.ready ? '就绪' : '未下载'} · SenseVoice ${m.sense?.ready ? '已缓存' : '未下载'}`
+      `中文 ${m.zh?.ready ? '已缓存(' + fmtMb(m.zh.bytes) + ')' : '未下载'} · VAD ${m.vad?.ready ? '就绪' : '未下载'} · SenseVoice ${m.sense?.ready ? '已缓存' : '未下载'}${whisperText}`
   } catch {
-    // ignore status read failure
   }
 }
 
@@ -861,6 +1021,7 @@ async function init(): Promise<void> {
     }
     state.settingsView = view
     state.backend = String((view.settings.asr as JsonMap).backend)
+    state.lang = String((view.settings.asr as JsonMap).localLanguage || 'zh')
     state.autoSubmit = Boolean((view.settings.voice as JsonMap).autoSubmit)
     state.effectiveWorkspaceRoot = view.effectiveWorkspaceRoot
     qs('workspaceTip').textContent = `工作区: ${view.effectiveWorkspaceRoot}`
@@ -868,7 +1029,6 @@ async function init(): Promise<void> {
     fillSettingsForm(view)
     void loadModelStatus()
   } catch {
-    // surfaced via toast
   }
   refreshStatusUI()
 }

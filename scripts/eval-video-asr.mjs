@@ -1,15 +1,5 @@
 #!/usr/bin/env node
-/**
- * Real-video ASR evaluation through the real compiled server over WebSocket (fake browser mic).
- *
- *  ffmpeg extract 16k mono f32le -> start dist/index.js (isolated data dir, autoSubmit off)
- *  -> WS start_listening -> stream 100ms PCM chunks at 1x real-time -> collect asr_partial/asr_final
- *  -> score against an optional reference SRT (CER/WER) + segmentation bounds.
- *
- * Usage:
- *   node scripts/eval-video-asr.mjs --video <path> --lang ko|en|ja|zh --start 0 --duration 40 \
- *        [--srt <path>] [--label name]
- */
+
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdtemp, rm, mkdir, writeFile, readFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
@@ -17,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WebSocket } from 'ws'
+import { ffmpegPath } from '../dist/scripts/models.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const sleep = ms => new Promise(r => setTimeout(r, ms))
@@ -42,11 +33,10 @@ const softLimit = SOFT_LIMIT[lang] ?? 44
 const hardLimit = HARD_LIMIT[lang] ?? 57
 
 function findFfmpeg() {
-  if (existsSync('D:\\ffmpeg\\bin\\ffmpeg.exe')) return 'D:\\ffmpeg\\bin\\ffmpeg.exe'
+  return ffmpegPath()
   return 'ffmpeg'
 }
 
-// ---------- reference SRT helpers ----------
 function parseSrt(text) {
   const out = []
   const blocks = String(text).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split(/\n{2,}/)
@@ -64,7 +54,6 @@ function parseSrt(text) {
   return out
 }
 
-// ---------- text normalisation & metrics ----------
 function stripForCer(s) {
   return Array.from(String(s || '').toLowerCase()
     .replace(/\[[^\]]*\]/g, ' ')
@@ -109,7 +98,7 @@ try {
   await mkdir(dataDir, { recursive: true })
   await mkdir(workspaceDir, { recursive: true })
 
-  // 1) extract audio: 16 kHz mono f32le
+
   const pcmPath = join(tmpDir, 'audio.f32')
   const ff = spawnSync(findFfmpeg(), [
     '-hide_banner', '-loglevel', 'error', '-y',
@@ -122,13 +111,13 @@ try {
   if (pcm.length < 16000) throw new Error('extracted audio too short / empty')
   const audioSec = pcm.length / 16000
 
-  // 2) isolated server settings: local ASR + chosen language + autoSubmit off (no LLM call)
+
   await writeFile(join(dataDir, 'settings.json'), JSON.stringify({
     asr: { backend: 'local', localLanguage: lang, useSenseVoice: true, senseITN: true, silenceMs: 1500 },
     voice: { autoSubmit: false },
   }, null, 2))
 
-  // 3) spawn the real server on an ephemeral port
+
   server = spawn(process.execPath, [join(root, 'dist', 'index.js'), '--no-open'], {
     cwd: root,
     env: {
@@ -155,14 +144,13 @@ try {
   const port = u.port
   const token = u.searchParams.get('token')
 
-  // 4) connect WS as fake microphone client
+
   ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`)
   await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej) })
 
   const events = { partials: 0, finals: [], errors: [], errorTimes: [], loading: null, lastEventAt: Date.now(), emptyCount: 0 }
   const partialStats = {
     maxSegLines: 0, maxLineLen: 0, missingSegments: 0, emptyTextWithSegs: 0, maxTextLen: 0,
-    partialTimeline: [], // {t, textLen, lines}
   }
   let listeningActive = false
   let ready = false
@@ -206,8 +194,8 @@ try {
   ws.send(JSON.stringify({ type: 'start_listening', mode: 'toggle' }))
   await readyPromise
 
-  // 5) stream audio in 100ms chunks at 1x real-time
-  const CHUNK_SAMPLES = 1600 // 100 ms @ 16 kHz
+
+  const CHUNK_SAMPLES = 1600
   const streamStartAt = Date.now()
   let sentSamples = 0
   for (let off = 0; off < pcm.length; off += CHUNK_SAMPLES) {
@@ -219,13 +207,13 @@ try {
     if (wait > 0) await sleep(wait)
   }
   const audioEndAt = Date.now()
-  // trailing 2.6s silence so VAD/silence endpoint finalizes the last utterance
+
   for (let i = 0; i < 26; i++) {
     ws.send(Buffer.alloc(CHUNK_SAMPLES * 4))
     await sleep(100)
   }
-  // wait for the silence-endpoint final (SenseVoice chunked decode can take several seconds);
-  // a max_length final may already have arrived before the audio ended, so wait for a NEW one.
+
+
   const finalsBeforeTail = events.finals.length
   const emptyBeforeTail = events.emptyCount
   const finalDeadline = Date.now() + 40_000
@@ -245,7 +233,7 @@ try {
   const hypAll = finals.map(f => f.text).join(' ')
   const allSegs = finals.flatMap(f => f.segments)
 
-  // segmentation stats per final
+
   const finalDetails = finals.map((f, idx) => {
     const segLens = f.segments.map(s => Array.from(s).length)
     const maxSegLen = segLens.length ? Math.max(...segLens) : 0
@@ -286,7 +274,7 @@ try {
     }
   }
 
-  // reference SRT scoring
+
   if (srtPath && existsSync(srtPath)) {
     const entries = parseSrt(await readFile(srtPath, 'utf8'))
       .filter(e => e.start >= startSec && e.start < startSec + durationSec)

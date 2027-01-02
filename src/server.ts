@@ -6,8 +6,7 @@ import type { AddressInfo } from 'node:net'
 import { WebSocketServer, WebSocket, type RawData } from 'ws'
 import { ConfigManager } from './config.js'
 import { VoiceController, type MicMode } from './voice-controller.js'
-import { redactSecrets } from './redact.js'
-import { errorMessageOf } from './errors.js'
+import { errorMessageOf, redactSecrets } from './config.js'
 
 export interface RunningServer {
   port: number
@@ -234,6 +233,12 @@ export async function startServer(options: {
         case 'cancel_utterance':
           void controller.cancelUtterance()
           break
+        case 'webspeech_partial':
+          controller.handleExternalText(String(msg.text ?? ''), false)
+          break
+        case 'webspeech_final':
+          controller.handleExternalText(String(msg.text ?? ''), true)
+          break
         case 'barge_in':
           controller.handleBargeIn(connSymbol, typeof msg.preRollBase64 === 'string' ? msg.preRollBase64 : undefined)
           break
@@ -262,7 +267,7 @@ export async function startServer(options: {
     ws.on('error', () => undefined)
   })
 
-  // Listen with port fallback if the requested port is occupied.
+
   const startPort = options.port ?? 17931
   for (let attempt = 0; attempt < 20; attempt++) {
     const tryPort = startPort === 0 ? 0 : startPort + attempt

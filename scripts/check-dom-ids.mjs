@@ -1,8 +1,5 @@
 #!/usr/bin/env node
-/**
- * Static consistency check: every DOM id referenced via qs/setVal/getVal/setCheck/getCheck in client/main.ts
- * must exist as id="..." in client/index.html (and duplicate ids are disallowed).
- */
+
 import { readFileSync } from 'node:fs'
 import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'

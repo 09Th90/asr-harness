@@ -1,19 +1,9 @@
-/**
- * Isolated ASR child process entry (forked by LocalAsrClient).
- * Adapted architecture from dsh-voice-mode asr-child.ts / sense-worker.ts (MIT).
- *
- * Modes:
- *  - zh / en: sherpa-onnx WASM streaming zipformer2 (live partials) + Silero VAD + SenseVoice final.
- *  - ja / ko: no local streaming model exists; SenseVoice worker produces incremental partials
- *             (throttled re-decodes of the recent audio window) and the final transcript.
- * Long utterances are decoded in pause-aligned chunks (<= 8s each) for better accuracy and punctuation.
- */
+
 import { Worker } from 'node:worker_threads'
 import sherpa_onnx from 'sherpa-onnx'
-import { concatFloat32 } from './wav.js'
-import { splitPcmAtPauses } from './chunks.js'
+import { concatFloat32, splitPcmAtPauses } from './audio.js'
 import { normalizeAsrText, type AsrLanguage } from './sentences.js'
-import { isFatalWasmError, type LocalChildInitConfig, type LocalChildOutbound, type LocalChildRequest } from './local-protocol.js'
+import { isFatalWasmError, type LocalChildInitConfig, type LocalChildOutbound, type LocalChildRequest } from './local.js'
 
 interface OnlineStream {
   acceptWaveform(sampleRate: number, samples: Float32Array): void
@@ -52,7 +42,7 @@ const SENSE_FINAL_MAX_CHUNK_SEC = 8
 const SENSE_FINAL_MIN_CHUNK_SEC = 3
 
 interface SegmentSession {
-  /** Null in SenseVoice-only mode (ja / ko). */
+
   stream: OnlineStream | null
   chunks: Float32Array[]
   samples: number
@@ -151,7 +141,6 @@ function runSenseDecode(samples: Float32Array): Promise<string> {
   })
 }
 
-/** Decode a long utterance with SenseVoice in pause-aligned chunks; keeps punctuation per chunk. */
 async function decodeFinalWithSense(pcm: Float32Array, language: AsrLanguage): Promise<string> {
   const chunks = splitPcmAtPauses(pcm, {
     sampleRate: SAMPLE_RATE,
@@ -223,10 +212,6 @@ function send(msg: LocalChildOutbound): void {
   if (process.connected) process.send?.(msg)
 }
 
-/**
- * SenseVoice-only mode (ja/ko) live partials: periodically re-decode the most recent audio window
- * in the worker thread. Stale results are dropped because the session is checked when the reply arrives.
- */
 function maybeStartSensePartial(streamId: string, s: SegmentSession): void {
   const cfg = config
   if (!cfg || !senseWorker || s.stream || s.finalized || s.sensePartialBusy) return
@@ -256,7 +241,7 @@ async function handleRequest(msg: LocalChildRequest): Promise<void> {
     switch (msg.kind) {
       case 'init': {
         const cfg = msg.config
-        // Build new recognizer before freeing the old one. SenseVoice-only languages skip the streaming model.
+
         let created: OnlineRecognizer | null = null
         if (cfg.streamingEnabled) {
           created = sherpa.createOnlineRecognizer({
@@ -367,9 +352,9 @@ async function handleRequest(msg: LocalChildRequest): Promise<void> {
         s.finalized = true
         const durationMs = Math.round((s.samples / SAMPLE_RATE) * 1000)
         const fullPcm = concatFloat32(s.chunks).slice(0, MAX_STREAM_SAMPLES)
-        // Trim leading/trailing silence using the VAD speech bounds before offline decoding:
-        // silence padding makes SenseVoice hallucinate tiny trailing fragments (e.g. "I.") and
-        // adds extra chunk decode time for nothing.
+
+
+
         let pcm = fullPcm
         if (s.firstVoiceSample >= 0 && s.lastVoiceSample > s.firstVoiceSample) {
           const leadPad = Math.round(0.2 * SAMPLE_RATE)
@@ -392,7 +377,6 @@ async function handleRequest(msg: LocalChildRequest): Promise<void> {
               while (recognizer.isReady(stream)) recognizer.decode(stream)
               text = recognizer.getResult(stream).text.trim() || text
             } catch {
-              // Fall back to the latest streaming partial.
             }
           }
         } finally {
@@ -407,7 +391,6 @@ async function handleRequest(msg: LocalChildRequest): Promise<void> {
               refined = true
             }
           } catch {
-            // Fall back to streaming / last SenseVoice partial text.
           }
         }
         send({

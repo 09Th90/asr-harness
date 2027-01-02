@@ -18,7 +18,6 @@ function openBrowser(url: string): void {
       spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref()
     }
   } catch {
-    // print URL in console as fallback
   }
 }
 

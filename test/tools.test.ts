@@ -29,7 +29,7 @@ describe('workspace path containment', () => {
     expect(resolveInsideRoot(root, '../outside/secret.txt').ok).toBe(false)
     expect(resolveInsideRoot(root, '..').ok).toBe(false)
     expect(resolveInsideRoot(root, path.join(outside, 'secret.txt')).ok).toBe(false)
-    // Absolute path of workspace itself is allowed by path.resolve semantics.
+
     expect(resolveInsideRoot(root, path.join(root, 'a.txt')).ok).toBe(true)
   })
 
@@ -81,8 +81,8 @@ describe('command risk classification and confirmation guard', () => {
       agent: { workspaceRoot: root, confirmDangerous: true },
       llm: { baseUrl: 'https://mock.local/v1', model: 'mock', apiKey: '', maxSteps: 5 },
     })
-    // ConfigManager keeps secrets separate; inject via env or update secrets file is unnecessary:
-    // streamChatCompletion is called through opts.fetchImpl so apiKey string itself is not checked.
+
+
     const runner = new AgentSessionRunner({
       projectDir: root,
       getConfig: () => cfgMgr.get(),
